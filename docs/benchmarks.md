@@ -35,7 +35,7 @@ cmake --build build/bench-gpu --target warpkep_kepler_benchmark --parallel 2
   > build/bench-gpu/fp32.csv 2> build/bench-gpu/fp32.log
 ```
 
-Both runs use the same workload and eight batch sizes from 1 to 1,048,576. The CPU baseline is FP64 in both runs. Use `--threads N` to choose a limit from 1 to 256. The default is the hardware concurrency hint within that range. Each batch uses at most one thread per trajectory. Parallel CPU timing includes dispatch and waiting for existing workers. Each CSV has the same columns, and the timing logs identify the GPU precision and thread limit.
+Both runs use the same workload and eight batch sizes from 1 to 1,048,576. The CPU baseline uses a scalar FP64 solve for each trajectory and distributes trajectories across threads. Use `--threads N` to choose a limit from 1 to 256. The default is the hardware concurrency hint within that range. Each batch uses at most one thread per trajectory. Parallel CPU timing includes dispatch and waiting for existing workers. Each CSV has the same columns, and the timing logs identify the GPU precision and thread limit.
 
 | CSV column | Meaning |
 | --- | --- |
@@ -52,12 +52,20 @@ The CPU and GPU use the same propagation code. Their agreement helps catch execu
 
 ### Example measurements
 
-One run on a shared NVIDIA RTX PRO 6000 Blackwell Workstation Edition (CUDA 12.8.93, GCC 13.3, Release, commit `7723601`) produced these medians in milliseconds.
+The measurements ran on a shared KVM guest with 16 vCPUs on an AMD Ryzen Threadripper PRO 9965WX, one thread per guest core, and a shared NVIDIA RTX PRO 6000 Blackwell Workstation Edition GPU. The measurements used GCC 13.3 (`-O3 -march=native`), CUDA 12.8.93, and commit `57163cc`.
 
-| Trajectories | FP64 kernel | FP32 kernel | FP64 with transfers | FP32 with transfers |
-| ---: | ---: | ---: | ---: | ---: |
-| 262,144 | 3.545 | 0.103 | 4.094 | 0.396 |
-| 1,048,576 | 12.742 | 0.295 | 14.838 | 1.424 |
+For 1,048,576 trajectories, the standalone CPU benchmark measured 85.8, 43.1, 23.3, 15.6, and 15.8 ms with 2, 4, 8, 12, and 16 threads respectively. At 16 threads, the generic Release build took 17.2 ms with either worker strategy, rounded to one decimal place. The earlier two-thread cap applied to the combined benchmark at commit `7723601`.
+
+With `-march=native`, GCC's vectorization report still marked the outer loop over trajectories as a missed optimization.
+
+The combined benchmark measured these medians in milliseconds for the same batch size. The FP32 row compares GPU FP32 with the multithreaded CPU FP64 baseline.
+
+| GPU precision | CPU FP64, serial | CPU FP64, 16 threads | GPU kernel | GPU with transfers |
+| --- | ---: | ---: | ---: | ---: |
+| FP64 | 168.7 | 13.38 | 12.76 | 14.86 |
+| FP32 | 168.8 | 11.79 | 0.295 | 1.423 |
+
+Across the four combined runs, the 16-thread CPU median ranged from 11.74 to 14.40 ms. The two FP64 kernel medians were 12.76 and 12.81 ms. Both FP32 kernel medians rounded to 0.295 ms.
 
 Across the eight FP32 batches, the maximum position and velocity errors against CPU FP64 were `5.42e-6` and `1.69e-5` in normalized units.
 
