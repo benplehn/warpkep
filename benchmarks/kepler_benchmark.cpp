@@ -1,4 +1,4 @@
-// CPU/GPU benchmark of the FP64 Kepler batch on a shared workload, for several batch sizes.
+// CPU/GPU benchmark on a shared workload, with FP64 CPU and FP32 or FP64 GPU.
 // Four timings per size (median of 9 repeats): CPU serial, CPU parallel, GPU kernel only
 // (CUDA events, 32 launches per repeat), GPU with transfers (steady_clock).
 // Every timed result is checked outside the timed intervals.
@@ -32,7 +32,8 @@ using CpuResults = std::vector<warpkep::detail::KeplerPropagationResult<double>>
 constexpr double mu = 1.0;                // shared workload is normalized with mu = 1
 constexpr int timed_repeats = 9;          // median of 9 measurements
 constexpr int launches_per_repeat = 32;   // amortize event resolution
-constexpr double tolerance = 1e-11;
+constexpr double fp64_tolerance = 1e-11;
+constexpr double fp32_tolerance = 5e-5;
 constexpr std::size_t max_threads = 2;    // CPU parallel baseline, fixed for reproducibility
 
 // RAII owners: the constructor acquires one CUDA resource, the destructor releases it.
@@ -109,7 +110,7 @@ void print_samples(std::size_t n, const char* label, const std::vector<double>& 
 }
 
 // Execution metadata, on stderr: without it, a timing cannot be interpreted.
-void print_metadata() {
+void print_metadata(double tolerance) {
     // 1. GPU: which device, and its main characteristics.
     int device = 0;
     require(cudaGetDevice(&device), "cudaGetDevice");
@@ -149,18 +150,19 @@ struct SizeResult {
 };
 
 // Full chain for one batch size: allocations, preparation, warm-ups, four timings and checks.
-SizeResult run_size(std::size_t n) {
+template <typename T, typename Launcher>
+SizeResult run_size(std::size_t n, double tolerance, Launcher launch_kepler) {
     const std::size_t threads = std::min(max_threads, n);
 
     // 1. Prepare: every allocation happens before any measurement.
     const auto inputs = warpkep_bench::make_inputs(n);
 
-    PinnedArray<double> h_in(7 * n);          // [r_x|r_y|r_z|v_x|v_y|v_z|dt]
-    PinnedArray<double> h_out(6 * n);         // [r_x|r_y|r_z|v_x|v_y|v_z]
+    PinnedArray<T> h_in(7 * n);               // [r_x|r_y|r_z|v_x|v_y|v_z|dt]
+    PinnedArray<T> h_out(6 * n);              // [r_x|r_y|r_z|v_x|v_y|v_z]
     PinnedArray<Status> h_status(n);
     PinnedArray<int> h_iter(n);
-    DeviceArray<double> d_in(7 * n);
-    DeviceArray<double> d_out(6 * n);
+    DeviceArray<T> d_in(7 * n);
+    DeviceArray<T> d_out(6 * n);
     DeviceArray<Status> d_status(n);
     DeviceArray<int> d_iter(n);
     CudaStream stream;
@@ -182,23 +184,23 @@ SizeResult run_size(std::size_t n) {
     // Pack AoS inputs into SoA slices: component k of trajectory i at k * n + i, durations in slice 6.
     for (std::size_t i = 0; i < n; ++i) {
         for (std::size_t k = 0; k < 3; ++k) {
-            h_in.ptr[k * n + i] = inputs[i].state.position[k];
-            h_in.ptr[(3 + k) * n + i] = inputs[i].state.velocity[k];
+            h_in.ptr[k * n + i] = static_cast<T>(inputs[i].state.position[k]);
+            h_in.ptr[(3 + k) * n + i] = static_cast<T>(inputs[i].state.velocity[k]);
         }
-        h_in.ptr[6 * n + i] = inputs[i].dt;
+        h_in.ptr[6 * n + i] = static_cast<T>(inputs[i].dt);
     }
 
     // Views: start address of each component slice (address arithmetic only).
-    warpkep::CartesianSoAConstView<double> input{};
+    warpkep::CartesianSoAConstView<T> input{};
     input.r_x = d_in.ptr + 0 * n;
     input.r_y = d_in.ptr + 1 * n;
     input.r_z = d_in.ptr + 2 * n;
     input.v_x = d_in.ptr + 3 * n;
     input.v_y = d_in.ptr + 4 * n;
     input.v_z = d_in.ptr + 5 * n;
-    const double* d_dt = d_in.ptr + 6 * n;
+    const T* d_dt = d_in.ptr + 6 * n;
 
-    warpkep::CartesianSoAView<double> output{};
+    warpkep::CartesianSoAView<T> output{};
     output.r_x = d_out.ptr + 0 * n;
     output.r_y = d_out.ptr + 1 * n;
     output.r_z = d_out.ptr + 2 * n;
@@ -275,15 +277,15 @@ SizeResult run_size(std::size_t n) {
     };
 
     const auto launch = [&] {
-        return warpkep::launch_kepler_soa_double(input, d_dt, mu, output, d_status.ptr, d_iter.ptr, n, stream.handle);
+        return launch_kepler(input, d_dt, static_cast<T>(mu), output, d_status.ptr, d_iter.ptr, n, stream.handle);
     };
 
     // Transfers, queued in the stream.
     const auto copy_in = [&] {
-        require(cudaMemcpyAsync(d_in.ptr, h_in.ptr, 7 * n * sizeof(double), cudaMemcpyHostToDevice, stream.handle), "cudaMemcpyAsync (inputs)");
+        require(cudaMemcpyAsync(d_in.ptr, h_in.ptr, 7 * n * sizeof(T), cudaMemcpyHostToDevice, stream.handle), "cudaMemcpyAsync (inputs)");
     };
     const auto copy_out = [&] {
-        require(cudaMemcpyAsync(h_out.ptr, d_out.ptr, 6 * n * sizeof(double), cudaMemcpyDeviceToHost, stream.handle), "cudaMemcpyAsync (states)");
+        require(cudaMemcpyAsync(h_out.ptr, d_out.ptr, 6 * n * sizeof(T), cudaMemcpyDeviceToHost, stream.handle), "cudaMemcpyAsync (states)");
         require(cudaMemcpyAsync(h_status.ptr, d_status.ptr, n * sizeof(Status), cudaMemcpyDeviceToHost, stream.handle), "cudaMemcpyAsync (statuses)");
         require(cudaMemcpyAsync(h_iter.ptr, d_iter.ptr, n * sizeof(int), cudaMemcpyDeviceToHost, stream.handle), "cudaMemcpyAsync (iterations)");
     };
@@ -298,7 +300,7 @@ SizeResult run_size(std::size_t n) {
 
     // Overwrite host outputs before a pass, so stale correct values cannot pass the check.
     const auto poison_host_outputs = [&] {
-        std::fill(h_out.ptr, h_out.ptr + 6 * n, std::numeric_limits<double>::quiet_NaN());
+        std::fill(h_out.ptr, h_out.ptr + 6 * n, std::numeric_limits<T>::quiet_NaN());
         std::fill(h_status.ptr, h_status.ptr + n, Status::invalid_input);
     };
 
@@ -362,19 +364,29 @@ SizeResult run_size(std::size_t n) {
     return result;
 }
 
-int main() {
+int main(int argc, char** argv) {
+    const bool fp32 = argc == 2 && std::string(argv[1]) == "--fp32";
+    if (argc != 1 && !fp32) {
+        std::cerr << "usage: " << argv[0] << " [--fp32]\n";
+        return 2;
+    }
+
     try {
-        print_metadata();
+        const double tolerance = fp32 ? fp32_tolerance : fp64_tolerance;
+        print_metadata(tolerance);
         constexpr std::size_t sizes[] = {1, 256, 257, 1000, 16384, 65536, 262144, 1048576};
 
-        std::cerr << "Workload: normalized two-body, mu = 1, FP64 | CPU threads: up to " << max_threads << " (hardware: " << std::thread::hardware_concurrency() << ")\n";
+        std::cerr << "Workload: normalized two-body, mu = 1 | GPU: " << (fp32 ? "FP32" : "FP64")
+                  << " | CPU: FP64, up to " << max_threads << " threads\n";
         std::cerr << "GPU kernel only: data on the GPU, CUDA events, " << launches_per_repeat << " launches per repeat\n";
         std::cerr << "GPU with transfers: copy in + 1 launch + 3 copies out + sync (pinned buffers; excludes AoS -> SoA packing)\n";
 
         // CSV on stdout; each row is flushed as soon as its size is done.
         std::cout << "n,threads,cpu_serial_ms,cpu_parallel_ms,gpu_kernel_ms,gpu_total_ms,max_error_r,max_error_v\n" << std::flush;
         for (std::size_t n : sizes) {
-            const SizeResult r = run_size(n);
+            const SizeResult r = fp32
+                ? run_size<float>(n, tolerance, warpkep::launch_kepler_soa_float)
+                : run_size<double>(n, tolerance, warpkep::launch_kepler_soa_double);
             std::cout << std::setprecision(9) << r.n << ',' << r.threads << ',' << r.cpu_serial_ms << ',' << r.cpu_parallel_ms << ',' << r.gpu_kernel_ms << ',' << r.gpu_total_ms << ',' << r.max_error_r << ',' << r.max_error_v << '\n' << std::flush;
         }
         return 0;
