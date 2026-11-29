@@ -8,6 +8,8 @@
 #include <utility>
 #include <vector>
 
+inline constexpr double default_kepler_fp32_tolerance = 1e-5;
+
 // One validation case shared by the CPU sample generator and the GPU test.
 // Data only: nothing here calls the propagator.
 struct KeplerValidationCase {
@@ -18,11 +20,14 @@ struct KeplerValidationCase {
     double length_scale;    // L used for position errors
     double velocity_scale;  // V used for velocity errors
     double tolerance;       // on scaled errors
+    double fp32_tolerance = default_kepler_fp32_tolerance;
 };
 
 // Periapsis state with r_p = 1 and mu = 1:
 // r = (1, 0, 0), v = (0, sqrt(1 + e), 0).
-inline KeplerValidationCase periapsis_case(std::string name, double e, double dt) {
+inline KeplerValidationCase periapsis_case(
+    std::string name, double e, double dt, double fp32_tolerance = default_kepler_fp32_tolerance
+) {
     return {
         std::move(name),
         {{1.0, 0.0, 0.0}, {0.0, std::sqrt(1.0 + e), 0.0}},
@@ -30,7 +35,8 @@ inline KeplerValidationCase periapsis_case(std::string name, double e, double dt
         1.0,    // mu
         1.0,    // length_scale
         1.0,    // velocity_scale
-        1e-11   // initial target, not tuned
+        1e-11,  // FP64
+        fp32_tolerance
     };
 }
 
@@ -118,8 +124,9 @@ inline std::vector<KeplerValidationCase> kepler_validation_cases() {
         const double a = 1.0 / (1.0 - e);
         const double period = 2.0 * pi * std::sqrt(a * a * a / 1.0);
 
-        cases.push_back(periapsis_case("periapsis_e0.5_10periods_forward", e, 10.0 * period));
-        cases.push_back(periapsis_case("periapsis_e0.5_10periods_backward", e, -10.0 * period));
+        // Period error accumulates over repeated revolutions in FP32.
+        cases.push_back(periapsis_case("periapsis_e0.5_10periods_forward", e, 10.0 * period, 2e-4));
+        cases.push_back(periapsis_case("periapsis_e0.5_10periods_backward", e, -10.0 * period, 2e-4));
     }
 
     // Orientation: one ellipse, one hyperbola.

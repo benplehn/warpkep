@@ -1,4 +1,4 @@
-// GPU validation of the FP64 Kepler batch.
+// GPU validation of the FP32 and FP64 Kepler batches.
 //
 // Checks, on the GPU, through the public library API:
 // - shared validation cases (grouped by mu: one launch shares one mu);
@@ -7,7 +7,7 @@
 // - invalid inputs in mixed batches, invalid mu;
 // - energy and angular momentum drift;
 // - forward/backward round trip of the GPU result.
-// Optionally exports GPU results for the independent references:
+// Optionally exports FP64 GPU results for the independent references:
 //   warpkep_test_kepler_gpu --samples gpu_samples.json
 
 #include "kepler_cases.hpp"
@@ -45,7 +45,11 @@ using Status = warpkep::KeplerPropagationStatus;
 constexpr double invariant_tolerance = 1e-11;
 constexpr double round_trip_tolerance = 1e-11;
 
+template <typename T>
+constexpr auto kepler_launcher = warpkep::launch_kepler_soa_double;
 
+template <>
+constexpr auto kepler_launcher<float> = warpkep::launch_kepler_soa_float;
 
 template <typename T>
 void upload(DeviceArray<T>& dst, const std::vector<T>& src, cudaStream_t stream) {
@@ -99,9 +103,11 @@ bool all_nan(const State& s) {
     return true;
 }
 
-bool same_state(const State& a, const State& b) {
+template <typename T>
+bool matches_input(const State& output, const State& input) {
     for (std::size_t k = 0; k < 3; ++k) {
-        if (a.position[k] != b.position[k] || a.velocity[k] != b.velocity[k]) {
+        if (output.position[k] != static_cast<T>(input.position[k])
+            || output.velocity[k] != static_cast<T>(input.velocity[k])) {
             return false;
         }
     }
@@ -150,6 +156,7 @@ struct BatchResult {
     std::vector<int> iterations;
 };
 
+template <typename T = double>
 BatchResult run_batch(const std::vector<State>& initial, const std::vector<double>& durations, double mu, cudaStream_t stream) {
     const std::size_t n = initial.size();
 
@@ -162,11 +169,12 @@ BatchResult run_batch(const std::vector<State>& initial, const std::vector<doubl
     }
 
     // 6 component arrays packed in one buffer: component k is [k*n, (k+1)*n]
-    std::vector<double> host_in(6 * n);
+    std::vector<T> host_in(6 * n);
+    const std::vector<T> host_dt(durations.begin(), durations.end());
     for (std::size_t i = 0; i < n; ++i) {
         for (std::size_t k = 0; k < 3; ++k) {
-            host_in[k * n + i] = initial[i].position[k];
-            host_in[(3 + k) * n + i] = initial[i].velocity[k];
+            host_in[k * n + i] = static_cast<T>(initial[i].position[k]);
+            host_in[(3 + k) * n + i] = static_cast<T>(initial[i].velocity[k]);
         }
     }
 
@@ -174,9 +182,9 @@ BatchResult run_batch(const std::vector<State>& initial, const std::vector<doubl
     // Each DeviceArray asks the CUDA driver for space in GPU memory and
     // stores its address in .ptr. The CPU can pass this address around,
     // but must never read or write through it directly.
-    DeviceArray<double> d_in(6 * n);    // 6 input components, one after another
-    DeviceArray<double> d_out(6 * n);   // 6 output components, same layout
-    DeviceArray<double> d_dt(n);        // one duration per trajectory
+    DeviceArray<T> d_in(6 * n);         // 6 input components, one after another
+    DeviceArray<T> d_out(6 * n);        // 6 output components, same layout
+    DeviceArray<T> d_dt(n);            // one duration per trajectory
     DeviceArray<Status> d_status(n);    // one status per trajectory
     DeviceArray<int> d_iter(n);         // one iteration count per trajectory
 
@@ -184,28 +192,28 @@ BatchResult run_batch(const std::vector<State>& initial, const std::vector<doubl
     // Plain CPU vectors, sized to hold exactly what comes back. They are
     // allocated before the first copy so that the cleanup below can wait for
     // the stream before any of them is destroyed.
-    std::vector<double> host_out(6 * n);   // same layout as d_out: [r_x|r_y|r_z|v_x|v_y|v_z]
+    std::vector<T> host_out(6 * n);   // same layout as d_out: [r_x|r_y|r_z|v_x|v_y|v_z]
     BatchResult result;
     result.statuses.resize(n);
     result.iterations.resize(n);
 
     try {
         // --- 3. Queue the copies CPU -> GPU in the stream ---
-        // host_in and durations are pageable (non-pinned) memory: the call may
+        // host_in and host_dt are pageable (non-pinned) memory: the call may
         // block until the data has been staged, it does not necessarily return
         // immediately. The GPU performs the copies in order, before the kernel.
         upload(d_in, host_in, stream);
-        upload(d_dt, durations, stream);
+        upload(d_dt, host_dt, stream);
 
         // --- 4. Describe where each component lives (pure address arithmetic) ---
-        // d_in is one block of 6*n doubles. The kernel expects six arrays, so we
+        // d_in is one block of 6*n elements. The kernel expects six arrays, so we
         // record the start address of each slice of n elements:
         //   [ r_x | r_y | r_z | v_x | v_y | v_z ]
         //     0n    1n    2n    3n    4n    5n
         // This is computed on the CPU and reads nothing on the GPU. host_in was
         // filled with the same layout (host_in[k * n + i]), so the copy lands
         // each component in its own slice.
-        warpkep::CartesianSoAConstView<double> input{};
+        warpkep::CartesianSoAConstView<T> input{};
         input.r_x = d_in.ptr + 0 * n;
         input.r_y = d_in.ptr + 1 * n;
         input.r_z = d_in.ptr + 2 * n;
@@ -214,7 +222,7 @@ BatchResult run_batch(const std::vector<State>& initial, const std::vector<doubl
         input.v_z = d_in.ptr + 5 * n;
 
         // Same slicing for the outputs, written by the kernel.
-        warpkep::CartesianSoAView<double> output{};
+        warpkep::CartesianSoAView<T> output{};
         output.r_x = d_out.ptr + 0 * n;
         output.r_y = d_out.ptr + 1 * n;
         output.r_z = d_out.ptr + 2 * n;
@@ -228,7 +236,7 @@ BatchResult run_batch(const std::vector<State>& initial, const std::vector<doubl
         // cudaSuccess means "kernel queued", not "computation finished".
         // We pass GPU addresses only: the kernel will read input/d_dt and write
         // output/d_status/d_iter directly in GPU memory.
-        cuda_check(warpkep::launch_kepler_soa_double(input, d_dt.ptr, mu, output, d_status.ptr, d_iter.ptr, n, stream), "launch_kepler_soa_double");
+        cuda_check(kepler_launcher<T>(input, d_dt.ptr, static_cast<T>(mu), output, d_status.ptr, d_iter.ptr, n, stream), "Kepler launch");
 
         // --- 6. Queue the copies GPU -> CPU ---
         // Queued after the kernel in the same stream, so the GPU runs them only
@@ -292,6 +300,7 @@ std::map<double, std::vector<std::size_t>> group_by_mu(const std::vector<KeplerV
     return groups;
 }
 
+template <typename T = double>
 std::vector<CaseResult> run_shared_cases(const std::vector<KeplerValidationCase>& cases, cudaStream_t stream) {
     std::vector<CaseResult> results(cases.size());
 
@@ -303,7 +312,7 @@ std::vector<CaseResult> run_shared_cases(const std::vector<KeplerValidationCase>
             durations.push_back(cases[idx].dt);
         }
 
-        const BatchResult batch = run_batch(states, durations, mu, stream);
+        const BatchResult batch = run_batch<T>(states, durations, mu, stream);
         for (std::size_t j = 0; j < indices.size(); ++j) {
             results[indices[j]] = {batch.states[j], batch.statuses[j], batch.iterations[j]};
         }
@@ -329,10 +338,37 @@ void check_shared_cases(const std::vector<KeplerValidationCase>& cases, const st
     }
 }
 
+void check_fp32_accuracy(const std::vector<KeplerValidationCase>& cases, const std::vector<CaseResult>& results, Report& report) {
+    MaxError position, velocity;
+    for (std::size_t i = 0; i < cases.size(); ++i) {
+        const auto& c = cases[i];
+        const auto ref = wd::propagate_kepler_cpu(c.initial, c.dt, c.mu);
+        const auto& got = results[i];
+        if (got.status != Status::success || ref.status != Status::success) {
+            report.fail(c.name + ": GPU FP32 " + status_text(got.status) + ", CPU FP64 " + status_text(ref.status));
+            continue;
+        }
+        const double e_r = distance(got.state.position, ref.state.position) / c.length_scale;
+        const double e_v = distance(got.state.velocity, ref.state.velocity) / c.velocity_scale;
+        position.update(e_r, c.name);
+        velocity.update(e_v, c.name);
+        if (!(e_r <= c.fp32_tolerance) || !(e_v <= c.fp32_tolerance)) {
+            std::ostringstream message;
+            message << c.name << ": scaled FP32 errors r=" << e_r << ", v=" << e_v
+                    << ", tolerance=" << c.fp32_tolerance;
+            report.fail(message.str());
+        }
+    }
+    std::cout << "FP32 vs CPU FP64 (" << cases.size() << " cases):\n"
+              << "  max scaled position error " << position.value << " (" << position.where << ")\n"
+              << "  max scaled velocity error " << velocity.value << " (" << velocity.where << ")\n";
+}
+
 // ---------------------------------------------------------------------------
 // Batch sizes around block boundaries (256 threads per block)
 // ---------------------------------------------------------------------------
 
+template <typename T = double>
 void check_batch_sizes(const std::vector<KeplerValidationCase>& cases, const std::vector<CaseResult>& results, cudaStream_t stream, Report& report) {
     std::cout << "Batch sizes\n";
 
@@ -355,7 +391,7 @@ void check_batch_sizes(const std::vector<KeplerValidationCase>& cases, const std
             durations[j] = c.dt;
         }
 
-        const BatchResult batch = run_batch(states, durations, mu, stream);
+        const BatchResult batch = run_batch<T>(states, durations, mu, stream);
 
         // Each element must match the result of the same case in the first run.
         std::size_t mismatches = 0;
@@ -380,9 +416,10 @@ void check_batch_sizes(const std::vector<KeplerValidationCase>& cases, const std
 }
 
 // n == 0: cudaSuccess, null pointers accepted, nothing submitted.
+template <typename T = double>
 void check_empty_batch(cudaStream_t stream, Report& report) {
     std::cout << "Empty batch\n";
-    const cudaError_t error = warpkep::launch_kepler_soa_double({}, nullptr, 1.0, {}, nullptr, nullptr, 0, stream);
+    const cudaError_t error = kepler_launcher<T>({}, nullptr, T{1}, {}, nullptr, nullptr, 0, stream);
     cuda_check(cudaStreamSynchronize(stream), "cudaStreamSynchronize");
 
     if (error != cudaSuccess) {
@@ -403,6 +440,7 @@ struct FailureCase {
     Status expected;  // success means: dt = 0 shortcut, unchanged state
 };
 
+template <typename T = double>
 void check_failures(const std::vector<KeplerValidationCase>& cases, const std::vector<CaseResult>& results, cudaStream_t stream, Report& report) {
     std::cout << "Expected failures (mixed batch, mu = 1)\n";
 
@@ -442,7 +480,7 @@ void check_failures(const std::vector<KeplerValidationCase>& cases, const std::v
         durations.push_back(neighbour.dt);
     }
 
-    const BatchResult batch = run_batch(states, durations, 1.0, stream);
+    const BatchResult batch = run_batch<T>(states, durations, 1.0, stream);
     const int before = report.failures;
 
     // Even indices: neighbours, unaffected by the failures next to them.
@@ -464,7 +502,7 @@ void check_failures(const std::vector<KeplerValidationCase>& cases, const std::v
         if (got != expected.expected) {
             report.fail(std::string(expected.name) + ": expected " + status_text(expected.expected) + ", got " + status_text(got));
         } else if (expected.expected == Status::success) {
-            if (!same_state(out, expected.initial) || batch.iterations[j] != 0) {
+            if (!matches_input<T>(out, expected.initial) || batch.iterations[j] != 0) {
                 report.fail(std::string(expected.name) + ": dt = 0 must return the initial state with 0 iterations");
             }
         } else if (!all_nan(out)) {
@@ -476,7 +514,7 @@ void check_failures(const std::vector<KeplerValidationCase>& cases, const std::v
     for (double bad_mu : {0.0, -1.0, nan, inf, -inf}) {
         const std::vector<State> s{cases[0].initial, valid};
         const std::vector<double> d{1.0, 1.0};
-        const BatchResult b = run_batch(s, d, bad_mu, stream);
+        const BatchResult b = run_batch<T>(s, d, bad_mu, stream);
 
         for (std::size_t j = 0; j < s.size(); ++j) {
             if (b.statuses[j] != Status::invalid_input || !all_nan(b.states[j])) {
@@ -660,6 +698,13 @@ int main(int argc, char** argv) {
         check_failures(cases, results, stream.handle, report);
         check_invariants(cases, results, report);
         check_round_trip(cases, results, stream.handle, report);
+
+        std::cout << "FP32 validation\n";
+        const auto fp32_results = run_shared_cases<float>(cases, stream.handle);
+        check_fp32_accuracy(cases, fp32_results, report);
+        check_batch_sizes<float>(cases, fp32_results, stream.handle, report);
+        check_empty_batch<float>(stream.handle, report);
+        check_failures<float>(cases, fp32_results, stream.handle, report);
 
         if (report.failures != 0) {
             std::cout << report.failures << " check(s) FAILED\n";
