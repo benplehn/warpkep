@@ -51,35 +51,12 @@ __global__ void kepler_propagation_soa_kernel(
     iterations[i] = result.iterations;
 }
 
-// Keep both precisions compiled; only FP64 is public for now.
-template __global__ void kepler_propagation_soa_kernel<double>(
-    CartesianSoAConstView<double>,
-    const double*,
-    double,
-    CartesianSoAView<double>,
-    KeplerPropagationStatus*,
-    int*,
-    std::size_t
-);
-
-template __global__ void kepler_propagation_soa_kernel<float>(
-    CartesianSoAConstView<float>,
-    const float*,
-    float,
-    CartesianSoAView<float>,
-    KeplerPropagationStatus*,
-    int*,
-    std::size_t
-);
-
-} // namespace
-
-// Contract documented in <warpkep/cuda/kepler.hpp>.
-cudaError_t launch_kepler_soa_double(
-    CartesianSoAConstView<double> input,
-    const double* durations,
-    double mu,
-    CartesianSoAView<double> output,
+template <typename T>
+cudaError_t launch_kepler_soa(
+    CartesianSoAConstView<T> input,
+    const T* durations,
+    T mu,
+    CartesianSoAView<T> output,
     KeplerPropagationStatus* statuses,
     int* iterations,
     std::size_t n,
@@ -101,7 +78,7 @@ cudaError_t launch_kepler_soa_double(
     const auto blocks = static_cast<unsigned int>(block_count);
 
     // 4. Submit to the caller's stream.
-    kepler_propagation_soa_kernel<double>
+    kepler_propagation_soa_kernel<T>
         <<<blocks, threads_per_block, 0, stream>>>(
             input,
             durations,
@@ -116,6 +93,34 @@ cudaError_t launch_kepler_soa_double(
     // It may also report errors from earlier asynchronous work.
     // Successful return does not establish execution completion.
     return cudaGetLastError();
+}
+
+} // namespace
+
+cudaError_t launch_kepler_soa_double(
+    CartesianSoAConstView<double> input,
+    const double* durations,
+    double mu,
+    CartesianSoAView<double> output,
+    KeplerPropagationStatus* statuses,
+    int* iterations,
+    std::size_t n,
+    cudaStream_t stream
+) {
+    return launch_kepler_soa(input, durations, mu, output, statuses, iterations, n, stream);
+}
+
+cudaError_t launch_kepler_soa_float(
+    CartesianSoAConstView<float> input,
+    const float* durations,
+    float mu,
+    CartesianSoAView<float> output,
+    KeplerPropagationStatus* statuses,
+    int* iterations,
+    std::size_t n,
+    cudaStream_t stream
+) {
+    return launch_kepler_soa(input, durations, mu, output, statuses, iterations, n, stream);
 }
 
 } // namespace warpkep

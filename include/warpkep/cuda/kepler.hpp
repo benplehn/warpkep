@@ -11,7 +11,7 @@ namespace warpkep{
 
 
 
-    // Experimental FP64 batch interface
+    // Experimental FP32 and FP64 batch interface
 
     // For n > 0:
     // - All arrays must be accessible on the selected CUDA device
@@ -31,6 +31,17 @@ namespace warpkep{
         const double* durations,
         double mu,
         CartesianSoAView<double> output,
+        KeplerPropagationStatus* statuses,
+        int* iterations,
+        std::size_t n,
+        cudaStream_t stream
+    );
+
+    cudaError_t launch_kepler_soa_float(
+        CartesianSoAConstView<float> input,
+        const float* durations,
+        float mu,
+        CartesianSoAView<float> output,
         KeplerPropagationStatus* statuses,
         int* iterations,
         std::size_t n,
