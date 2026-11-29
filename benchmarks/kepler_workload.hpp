@@ -3,8 +3,13 @@
 #include <warpkep/detail/kepler_cpu.hpp>
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
+#include <condition_variable>
 #include <cstddef>
+#include <mutex>
+#include <stdexcept>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -52,7 +57,7 @@ inline void propagate_range(
     const std::vector<Input>& inputs,
     std::vector<KeplerPropagationResult<double>>& outputs,
     std::size_t begin, std::size_t end
-) {
+) noexcept {
     for (std::size_t i = begin; i < end; ++i) {
         outputs[i] = warpkep::detail::propagate_kepler_cpu<double>(
             inputs[i].state, inputs[i].dt, 1.0
@@ -61,43 +66,106 @@ inline void propagate_range(
 }
 
 
-// Preconditions:
-// - thread_count >= 1
-// - outputs.size() == inputs.size()
-inline void run_batch(const std::vector<Input>& inputs, std::vector<KeplerPropagationResult<double>>& outputs, std::size_t thread_count) {
-    if (thread_count == 1) {
-        propagate_range(inputs, outputs, 0, inputs.size());
-        return;
+// Single caller, with equally sized, stable buffers and 1 <= thread_count <= batch size.
+// Workers keep their contiguous ranges and the caller processes the last range.
+class CpuBatch {
+public:
+    CpuBatch(
+        const std::vector<Input>& inputs,
+        std::vector<KeplerPropagationResult<double>>& outputs,
+        std::size_t thread_count
+    ) : inputs_(inputs), outputs_(outputs) {
+        const std::size_t base = inputs.size() / thread_count;
+        const std::size_t extra = inputs.size() % thread_count;
+        const auto boundary = [&](std::size_t t) {
+            return t * base + std::min(t, extra);
+        };
+        caller_begin_ = boundary(thread_count - 1);
+        workers_.reserve(thread_count - 1);
+        try {
+            for (std::size_t t = 0; t + 1 < thread_count; ++t) {
+                workers_.emplace_back(&CpuBatch::worker, this, boundary(t), boundary(t + 1));
+            }
+        } catch (...) {
+            stop_workers();
+            throw;
+        }
     }
 
-    std::vector<std::thread> workers;
-    workers.reserve(thread_count - 1);
-    const std::size_t base = inputs.size() / thread_count;
-    const std::size_t extra = inputs.size() % thread_count;
-    auto boundary = [&](std::size_t t) {
-        return t * base + std::min(t, extra);
-    };
+    ~CpuBatch() { stop_workers(); }
+    CpuBatch(const CpuBatch&) = delete;
+    CpuBatch& operator=(const CpuBatch&) = delete;
 
-    // The caller handles one chunk, so the total is thread_count threads.
-    try {
-        for (std::size_t t = 0; t + 1 < thread_count; ++t) {
-            const std::size_t begin = boundary(t);
-            const std::size_t end = boundary(t + 1);
-            workers.emplace_back([&inputs, &outputs, begin, end] {
-                propagate_range(inputs, outputs, begin, end);
-            });
+    void run() {
+        if (workers_.empty()) {
+            propagate_range(inputs_, outputs_, 0, inputs_.size());
+            return;
         }
 
-        propagate_range(inputs, outputs, boundary(thread_count - 1), inputs.size());
-    } catch (...) {
-        for (auto& worker : workers) {
+        {
+            const std::lock_guard<std::mutex> lock(mutex_);
+            pending_ = workers_.size();
+            ++generation_;
+        }
+        start_.notify_all();
+        propagate_range(inputs_, outputs_, caller_begin_, inputs_.size());
+        std::unique_lock<std::mutex> lock(mutex_);
+        done_.wait(lock, [&] { return pending_ == 0; });
+    }
+
+private:
+    void worker(std::size_t begin, std::size_t end) {
+        std::size_t last_generation = 0;
+        std::unique_lock<std::mutex> lock(mutex_);
+        for (;;) {
+            start_.wait(lock, [&] { return stopping_ || generation_ != last_generation; });
+            if (stopping_) {
+                return;
+            }
+            last_generation = generation_;
+            lock.unlock();
+            propagate_range(inputs_, outputs_, begin, end);
+            lock.lock();
+            if (--pending_ == 0) {
+                done_.notify_one();
+            }
+        }
+    }
+
+    void stop_workers() {
+        {
+            const std::lock_guard<std::mutex> lock(mutex_);
+            stopping_ = true;
+        }
+        start_.notify_all();
+        for (auto& worker : workers_) {
             worker.join();
         }
-        throw;
     }
-    for (auto& worker : workers) {
-        worker.join();
+
+    const std::vector<Input>& inputs_;
+    std::vector<KeplerPropagationResult<double>>& outputs_;
+    std::size_t caller_begin_ = 0;
+    std::vector<std::thread> workers_;
+    std::mutex mutex_;
+    std::condition_variable start_;
+    std::condition_variable done_;
+    std::size_t generation_ = 0;
+    std::size_t pending_ = 0;
+    bool stopping_ = false;
+};
+
+inline constexpr std::size_t max_cpu_threads = 256;
+
+inline std::size_t positive_integer(const char* argument) {
+    const std::string_view text(argument);
+    std::size_t value = 0;
+    const auto* end = text.data() + text.size();
+    const auto parsed = std::from_chars(text.data(), end, value);
+    if (parsed.ec != std::errc{} || parsed.ptr != end || value == 0) {
+        throw std::invalid_argument("Arguments must fit a positive size_t");
     }
+    return value;
 }
 
 

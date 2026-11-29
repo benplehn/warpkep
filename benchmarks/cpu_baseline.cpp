@@ -46,68 +46,55 @@ void check_results(
     }
 }
 
-double measure(
-    const std::vector<warpkep_bench::Input>& inputs,
-    std::vector<KeplerPropagationResult<double>>& outputs,
-    std::size_t threads
-) {
+double measure(warpkep_bench::CpuBatch& batch) {
     const auto start = std::chrono::steady_clock::now();
-    warpkep_bench::run_batch(inputs, outputs, threads);
+    batch.run();
     const auto stop = std::chrono::steady_clock::now();
     return std::chrono::duration<double>(stop - start).count();
 }
 
 
 
-std::size_t positive_integer(const char* text) {
-    const std::string value(text);
-    if (value.empty() || value.find_first_not_of("0123456789") != std::string::npos) {
-        throw std::invalid_argument("Arguments must be positive integers");
-    }
-    std::size_t consumed = 0;
-    const auto parsed = std::stoull(value, &consumed);
-    if (consumed != value.size() || parsed == 0
-        || parsed > static_cast<unsigned long long>(static_cast<std::size_t>(-1))) {
-        throw std::invalid_argument("Arguments must fit a positive size_t");
-    }
-    return static_cast<std::size_t>(parsed);
-}
-
 } // namespace
 
 int main(int argc, char** argv) {
     try {
+        using warpkep_bench::max_cpu_threads;
+        using warpkep_bench::positive_integer;
+
         if (argc > 4) {
             throw std::invalid_argument("Usage: warpkep_cpu_baseline [count] [threads] [repeats]");
         }
         const unsigned int hint = std::thread::hardware_concurrency();
         const std::size_t count = argc > 1 ? positive_integer(argv[1]) : 200000;
         const std::size_t threads = argc > 2 ? positive_integer(argv[2])
-            : std::min<std::size_t>({std::max(1u, hint), count, 256});
+            : std::min<std::size_t>({std::max(1u, hint), count, max_cpu_threads});
         const std::size_t repeats = argc > 3 ? positive_integer(argv[3]) : 5;
-        if (threads > count || threads > 256) {
-            throw std::invalid_argument("Thread count must be <= count and <= 256");
+        if (threads > count || threads > max_cpu_threads) {
+            throw std::invalid_argument("Thread count must be <= count and <= " + std::to_string(max_cpu_threads));
         }
 
         const auto inputs = warpkep_bench::make_inputs(count);
         std::vector<KeplerPropagationResult<double>> serial(count), parallel(count);
+        warpkep_bench::CpuBatch serial_batch(inputs, serial, 1);
+        warpkep_bench::CpuBatch parallel_batch(inputs, parallel, threads);
         std::vector<double> serial_times, parallel_times;
         serial_times.reserve(repeats);
         parallel_times.reserve(repeats);
 
         // Warm both paths and check partitioning before timing.
-        warpkep_bench::run_batch(inputs, serial, 1);
-        run_batch(inputs, parallel, threads);
+        serial_batch.run();
+        parallel_batch.run();
         check_results(serial, parallel);
 
         for (std::size_t trial = 0; trial < repeats; ++trial) {
             // Alternate order to reduce a systematic thermal/order bias.
             if (trial % 2 == 0) {
-                serial_times.push_back(measure(inputs, serial, 1));
-                parallel_times.push_back(measure(inputs, parallel, threads));
+                serial_times.push_back(measure(serial_batch));
+                parallel_times.push_back(measure(parallel_batch));
             } else {
-                parallel_times.push_back(measure(inputs, parallel, threads));
-                serial_times.push_back(measure(inputs, serial, 1));
+                parallel_times.push_back(measure(parallel_batch));
+                serial_times.push_back(measure(serial_batch));
             }
             check_results(serial, parallel); // Outside the timed interval.
         }
@@ -126,8 +113,8 @@ int main(int argc, char** argv) {
                   << "Timed repeats: " << repeats << '\n'
                   << "Failures: 0\n"
                   << "Serial/parallel states, statuses and iterations: identical\n"
-                  << "Timing includes thread creation and joining; excludes generation,\n"
-                  << "output allocation, warm-up, checks and printing.\n"
+                  << "Timing includes dispatch and completion with persistent CPU workers.\n"
+                  << "Worker creation, allocation, warm-up and checks run outside timing.\n"
                   << std::fixed << std::setprecision(3)
                   << "Serial median: " << serial_seconds * 1000.0 << " ms\n"
                   << "Parallel median: " << parallel_seconds * 1000.0 << " ms\n"

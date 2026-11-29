@@ -13,7 +13,9 @@ cmake --build build/bench --target warpkep_cpu_baseline --parallel 2
 ./build/bench/warpkep_cpu_baseline 200000 4 5
 ```
 
-Arguments are `[count] [threads] [repeats]`, all positive integers. This example runs 200,000 propagations with four threads and five repeats. The program reports median timings and checks that serial and parallel results agree. There is no pass/fail threshold on speed.
+Arguments are `[count] [threads] [repeats]`, all positive integers. This example runs 200,000 propagations with four threads and five repeats. The benchmark reuses its CPU workers across repetitions and checks serial/parallel agreement outside the measured interval.
+
+Set `-DWARPKEP_BENCHMARK_NATIVE=ON` at configure time to add `-march=native` to both Kepler benchmark executables when built. Use a Release build for the timing comparison and record the CPU model and available logical CPUs with the results.
 
 ## CPU/GPU comparison
 
@@ -23,16 +25,17 @@ On a CUDA machine:
 cmake -S . -B build/bench-gpu \
   -DCMAKE_BUILD_TYPE=Release \
   -DWARPKEP_BUILD_BENCHMARKS=ON \
+  -DWARPKEP_BENCHMARK_NATIVE=ON \
   -DWARPKEP_ENABLE_CUDA=ON \
   -DCMAKE_CUDA_ARCHITECTURES=native
 cmake --build build/bench-gpu --target warpkep_kepler_benchmark --parallel 2
-./build/bench-gpu/warpkep_kepler_benchmark \
+./build/bench-gpu/warpkep_kepler_benchmark --threads 16 \
   > build/bench-gpu/fp64.csv 2> build/bench-gpu/fp64.log
-./build/bench-gpu/warpkep_kepler_benchmark --fp32 \
+./build/bench-gpu/warpkep_kepler_benchmark --fp32 --threads 16 \
   > build/bench-gpu/fp32.csv 2> build/bench-gpu/fp32.log
 ```
 
-Both runs use the same workload and eight batch sizes from 1 to 1,048,576. The CPU baseline is FP64 in both runs. Each CSV has the same columns, and the timing logs identify the GPU precision.
+Both runs use the same workload and eight batch sizes from 1 to 1,048,576. The CPU baseline is FP64 in both runs. Use `--threads N` to choose a limit from 1 to 256. The default is the hardware concurrency hint within that range. Each batch uses at most one thread per trajectory. Parallel CPU timing includes dispatch and waiting for existing workers. Each CSV has the same columns, and the timing logs identify the GPU precision and thread limit.
 
 | CSV column | Meaning |
 | --- | --- |

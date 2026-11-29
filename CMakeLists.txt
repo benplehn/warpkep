@@ -132,6 +132,7 @@ endif()
 
 
 option(WARPKEP_BUILD_BENCHMARKS "Build CPU benchmarks" OFF)
+option(WARPKEP_BENCHMARK_NATIVE "Tune the Kepler benchmark binaries for the build CPU" OFF)
 
 if(WARPKEP_BUILD_BENCHMARKS)
     find_package(Threads REQUIRED)
@@ -167,6 +168,18 @@ if(WARPKEP_BUILD_BENCHMARKS)
             set(WARPKEP_GIT_COMMIT "unknown")
         endif()
         target_compile_definitions(warpkep_kepler_benchmark PRIVATE WARPKEP_GIT_COMMIT="${WARPKEP_GIT_COMMIT}")
+    endif()
+
+    if(WARPKEP_BENCHMARK_NATIVE)
+        include(CheckCXXCompilerFlag)
+        check_cxx_compiler_flag("-march=native" WARPKEP_HAS_MARCH_NATIVE)
+        if(NOT WARPKEP_HAS_MARCH_NATIVE)
+            message(FATAL_ERROR "WARPKEP_BENCHMARK_NATIVE requires C++ compiler support for -march=native")
+        endif()
+        target_compile_options(warpkep_cpu_baseline PRIVATE -march=native)
+        if(TARGET warpkep_kepler_benchmark)
+            target_compile_options(warpkep_kepler_benchmark PRIVATE -march=native)
+        endif()
     endif()
 endif()
 

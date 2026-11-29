@@ -23,6 +23,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -34,7 +35,6 @@ constexpr int timed_repeats = 9;          // median of 9 measurements
 constexpr int launches_per_repeat = 32;   // amortize event resolution
 constexpr double fp64_tolerance = 1e-11;
 constexpr double fp32_tolerance = 5e-5;
-constexpr std::size_t max_threads = 2;    // CPU parallel baseline, fixed for reproducibility
 
 // RAII owners: the constructor acquires one CUDA resource, the destructor releases it.
 // RAII does not wait for pending GPU work: synchronize before buffers go out of scope.
@@ -110,7 +110,7 @@ void print_samples(std::size_t n, const char* label, const std::vector<double>& 
 }
 
 // Execution metadata, on stderr: without it, a timing cannot be interpreted.
-void print_metadata(double tolerance) {
+void print_metadata(double tolerance, std::size_t threads, unsigned int concurrency_hint) {
     // 1. GPU: which device, and its main characteristics.
     int device = 0;
     require(cudaGetDevice(&device), "cudaGetDevice");
@@ -129,12 +129,12 @@ void print_metadata(double tolerance) {
 
     // 3. CPU side: host compiler, threads, source commit.
     std::cerr << "Host compiler: " << __VERSION__ << '\n';
-    std::cerr << "CPU threads: " << max_threads << " used at most | " << std::thread::hardware_concurrency() << " available\n";
+    std::cerr << "CPU threads: up to " << threads << " | hardware concurrency hint: " << concurrency_hint << '\n';
     std::cerr << "Commit: " << WARPKEP_GIT_COMMIT << '\n';
     std::cerr << "Timed repeats: " << timed_repeats << '\n';
     std::cerr << "Kernel launches per repeat: " << launches_per_repeat << '\n';
     std::cerr << "GPU/CPU absolute error tolerance: " << tolerance << '\n';
-    std::cerr << "CPU parallel timing includes thread creation and joining.\n";
+    std::cerr << "CPU parallel timing includes dispatch and completion with persistent workers.\n";
 }
 
 // One CSV row.
@@ -151,8 +151,8 @@ struct SizeResult {
 
 // Full chain for one batch size: allocations, preparation, warm-ups, four timings and checks.
 template <typename T, typename Launcher>
-SizeResult run_size(std::size_t n, double tolerance, Launcher launch_kepler) {
-    const std::size_t threads = std::min(max_threads, n);
+SizeResult run_size(std::size_t n, std::size_t thread_limit, double tolerance, Launcher launch_kepler) {
+    const std::size_t threads = std::min(thread_limit, n);
 
     // 1. Prepare: every allocation happens before any measurement.
     const auto inputs = warpkep_bench::make_inputs(n);
@@ -212,7 +212,9 @@ SizeResult run_size(std::size_t n, double tolerance, Launcher launch_kepler) {
     CpuResults cpu(n);
     CpuResults cpu_serial(n);
     CpuResults cpu_parallel(n);
-    warpkep_bench::run_batch(inputs, cpu, 1);
+    warpkep_bench::propagate_range(inputs, cpu, 0, n);
+    warpkep_bench::CpuBatch serial_batch(inputs, cpu_serial, 1);
+    warpkep_bench::CpuBatch parallel_batch(inputs, cpu_parallel, threads);
 
     // One duration per repeat, in milliseconds.
     std::vector<double> cpu_serial_ms;
@@ -229,7 +231,7 @@ SizeResult run_size(std::size_t n, double tolerance, Launcher launch_kepler) {
         for (std::size_t i = 0; i < n; ++i) {
             const auto& got = results[i];
             const auto& ref = cpu[i];
-            bool same = got.status == ref.status;
+            bool same = got.status == ref.status && got.iterations == ref.iterations;
             for (std::size_t k = 0; k < 3; ++k) {
                 same = same && got.state.position[k] == ref.state.position[k] && got.state.velocity[k] == ref.state.velocity[k];
             }
@@ -240,17 +242,17 @@ SizeResult run_size(std::size_t n, double tolerance, Launcher launch_kepler) {
     // 2. CPU serial: 9 timed runs. The reference run above served as warm-up.
     for (int repeat = 0; repeat < timed_repeats; ++repeat) {
         const auto begin = std::chrono::steady_clock::now();
-        warpkep_bench::run_batch(inputs, cpu_serial, 1);
+        serial_batch.run();
         const auto end = std::chrono::steady_clock::now();
         cpu_serial_ms.push_back(std::chrono::duration<double, std::milli>(end - begin).count());
         check_cpu(cpu_serial, "CPU serial");  // outside the timed interval
     }
 
-    // 3. CPU parallel: one untimed warm-up (thread creation, caches), then 9 timed runs.
-    warpkep_bench::run_batch(inputs, cpu_parallel, threads);
+    // 3. CPU parallel: warm up the pool, then reuse it for all 9 timed runs.
+    parallel_batch.run();
     for (int repeat = 0; repeat < timed_repeats; ++repeat) {
         const auto begin = std::chrono::steady_clock::now();
-        warpkep_bench::run_batch(inputs, cpu_parallel, threads);
+        parallel_batch.run();
         const auto end = std::chrono::steady_clock::now();
         cpu_parallel_ms.push_back(std::chrono::duration<double, std::milli>(end - begin).count());
         check_cpu(cpu_parallel, "CPU parallel");  // outside the timed interval
@@ -365,19 +367,35 @@ SizeResult run_size(std::size_t n, double tolerance, Launcher launch_kepler) {
 }
 
 int main(int argc, char** argv) {
-    const bool fp32 = argc == 2 && std::string(argv[1]) == "--fp32";
-    if (argc != 1 && !fp32) {
-        std::cerr << "usage: " << argv[0] << " [--fp32]\n";
+    const unsigned int concurrency_hint = std::thread::hardware_concurrency();
+    std::size_t threads = std::min<std::size_t>(std::max(1u, concurrency_hint), warpkep_bench::max_cpu_threads);
+    bool fp32 = false;
+    try {
+        for (int i = 1; i < argc; ++i) {
+            const std::string_view arg = argv[i];
+            if (arg == "--fp32") {
+                fp32 = true;
+            } else if (arg == "--threads" && i + 1 < argc) {
+                threads = warpkep_bench::positive_integer(argv[++i]);
+                if (threads > warpkep_bench::max_cpu_threads) {
+                    throw std::invalid_argument("Thread count must be <= " + std::to_string(warpkep_bench::max_cpu_threads));
+                }
+            } else {
+                throw std::invalid_argument("Invalid argument: " + std::string(arg));
+            }
+        }
+    } catch (const std::invalid_argument& error) {
+        std::cerr << error.what() << "\nusage: " << argv[0] << " [--fp32] [--threads N]\n";
         return 2;
     }
 
     try {
         const double tolerance = fp32 ? fp32_tolerance : fp64_tolerance;
-        print_metadata(tolerance);
+        print_metadata(tolerance, threads, concurrency_hint);
         constexpr std::size_t sizes[] = {1, 256, 257, 1000, 16384, 65536, 262144, 1048576};
 
         std::cerr << "Workload: normalized two-body, mu = 1 | GPU: " << (fp32 ? "FP32" : "FP64")
-                  << " | CPU: FP64, up to " << max_threads << " threads\n";
+                  << " | CPU: FP64\n";
         std::cerr << "GPU kernel only: data on the GPU, CUDA events, " << launches_per_repeat << " launches per repeat\n";
         std::cerr << "GPU with transfers: copy in + 1 launch + 3 copies out + sync (pinned buffers; excludes AoS -> SoA packing)\n";
 
@@ -385,8 +403,8 @@ int main(int argc, char** argv) {
         std::cout << "n,threads,cpu_serial_ms,cpu_parallel_ms,gpu_kernel_ms,gpu_total_ms,max_error_r,max_error_v\n" << std::flush;
         for (std::size_t n : sizes) {
             const SizeResult r = fp32
-                ? run_size<float>(n, tolerance, warpkep::launch_kepler_soa_float)
-                : run_size<double>(n, tolerance, warpkep::launch_kepler_soa_double);
+                ? run_size<float>(n, threads, tolerance, warpkep::launch_kepler_soa_float)
+                : run_size<double>(n, threads, tolerance, warpkep::launch_kepler_soa_double);
             std::cout << std::setprecision(9) << r.n << ',' << r.threads << ',' << r.cpu_serial_ms << ',' << r.cpu_parallel_ms << ',' << r.gpu_kernel_ms << ',' << r.gpu_total_ms << ',' << r.max_error_r << ',' << r.max_error_v << '\n' << std::flush;
         }
         return 0;
