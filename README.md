@@ -13,7 +13,7 @@ The current version is `0.1.0.dev0`. The numerical interfaces are experimental, 
 | Capability | Interface | Precision | Availability |
 | --- | --- | --- | --- |
 | Scalar Kepler propagation | Internal C++, host/device templates | FP32 / FP64 | Implemented; FP64 reference validation |
-| Batched Kepler propagation | C++ CUDA, device-resident SoA arrays | FP64 | Experimental |
+| Batched Kepler propagation | C++ CUDA, device-resident SoA arrays | FP32 / FP64 | Experimental |
 | Batched Kepler propagation | Python / CuPy, synchronous | `float64` | Experimental; CUDA build required |
 | Zero-revolution Lambert | Internal C++, short and long arcs | FP64 | Implemented |
 | Multi-revolution Lambert | Internal C++, fixed `M`, two branch slots | FP64 | Implemented; analytical tests for `M = 1, 2` |

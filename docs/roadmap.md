@@ -6,7 +6,7 @@ The current version is `0.1.0.dev0`. This page lists what is implemented and the
 
 - Universal-variable Kepler propagation using the same numerical code on CPU and GPU.
 - FP32/FP64 precision tests and independent FP64 CPU comparisons with pykep and heyoka.
-- Experimental FP64 CUDA propagation with preallocated SoA buffers and caller-supplied streams.
+- Experimental FP32 and FP64 CUDA propagation with preallocated SoA buffers and caller-supplied streams.
 - Synchronous Python/CuPy propagation returning GPU arrays and a status for each trajectory.
 - CPU FP64 Lambert for short and long arcs at zero revolutions.
 - CPU FP64 multi-revolution Lambert with a requested `M`, minimum search, two branches and reusable geometry.

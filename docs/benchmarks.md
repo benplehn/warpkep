@@ -27,10 +27,12 @@ cmake -S . -B build/bench-gpu \
   -DCMAKE_CUDA_ARCHITECTURES=native
 cmake --build build/bench-gpu --target warpkep_kepler_benchmark --parallel 2
 ./build/bench-gpu/warpkep_kepler_benchmark \
-  > build/bench-gpu/results.csv 2> build/bench-gpu/metadata.log
+  > build/bench-gpu/fp64.csv 2> build/bench-gpu/fp64.log
+./build/bench-gpu/warpkep_kepler_benchmark --fp32 \
+  > build/bench-gpu/fp32.csv 2> build/bench-gpu/fp32.log
 ```
 
-The program tests fixed batch sizes from 1 to 1,048,576. Results go to stdout as CSV; environment information and individual timing samples go to stderr.
+Both runs use the same workload and eight batch sizes from 1 to 1,048,576. The CPU baseline is FP64 in both runs. Each CSV has the same columns, and the timing logs identify the GPU precision.
 
 | CSV column | Meaning |
 | --- | --- |
@@ -39,11 +41,22 @@ The program tests fixed batch sizes from 1 to 1,048,576. Results go to stdout as
 | `cpu_parallel_ms` | Median parallel CPU propagation time |
 | `gpu_kernel_ms` | Per-launch kernel time measured with CUDA events on resident data |
 | `gpu_total_ms` | Input transfer, one launch, output/status/iteration transfers and synchronization |
-| `max_error_r`, `max_error_v` | Maximum position/velocity disagreement checked by the harness |
+| `max_error_r`, `max_error_v` | Maximum Euclidean position/velocity errors against CPU FP64 in normalized units |
 
 GPU memory and pinned host buffers are allocated before timing. After a one-second warm-up, the program takes nine samples, with 32 launches per kernel timing sample. The measurement including transfers excludes allocation and CPU conversion from AoS to SoA. It does not include the Python/CuPy wrapper's allocation and binding costs.
 
 The CPU and GPU use the same propagation code. Their agreement helps catch execution errors; the separate [reference comparisons](validation.md#independent-kepler-references) check numerical accuracy independently.
+
+### Example measurements
+
+One run on a shared NVIDIA RTX PRO 6000 Blackwell Workstation Edition (CUDA 12.8.93, GCC 13.3, Release, commit `7723601`) produced these medians in milliseconds.
+
+| Trajectories | FP64 kernel | FP32 kernel | FP64 with transfers | FP32 with transfers |
+| ---: | ---: | ---: | ---: | ---: |
+| 262,144 | 3.545 | 0.103 | 4.094 | 0.396 |
+| 1,048,576 | 12.742 | 0.295 | 14.838 | 1.424 |
+
+Across the eight FP32 batches, the maximum position and velocity errors against CPU FP64 were `5.42e-6` and `1.69e-5` in normalized units.
 
 ## Lambert batches on CUDA
 

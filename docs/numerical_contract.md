@@ -42,7 +42,7 @@ Coincident, collinear and nearly collinear positions are unsupported. The geomet
 
 ## Precision and termination
 
-CPU Kepler primitives accept FP32 and FP64; independent reference comparisons use FP64. Both Lambert entry points require FP64 at compile time. The CUDA batch APIs and Python/CuPy wrappers use FP64, with no implicit downcasting.
+The CPU Kepler primitives and C++ CUDA Kepler launchers accept FP32 and FP64. Independent reference comparisons use FP64. The Lambert solvers and Python/CuPy wrappers use FP64.
 
 | Solver setting | Default | Acceptance meaning |
 | --- | --- | --- |

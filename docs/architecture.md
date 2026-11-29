@@ -16,7 +16,7 @@ Call paths for the scalar Kepler and Lambert solvers and their CUDA batches.
 | `include/warpkep/lambert_status.hpp`                                        | `LambertStatus`                                                                       | Public                       |
 | `include/warpkep/cartesian_soa.hpp`                                         | `CartesianSoAConstView`, `CartesianSoAView`(six pointers, no ownership)               | Public                       |
 | `include/warpkep/kepler_status.hpp`                                         | `KeplerPropagationStatus`, `propagation_status_name`                                  | Public                       |
-| `include/warpkep/cuda/kepler.hpp`                                           | Declaration of`launch_kepler_soa_double` and its contract                             | Public                       |
+| `include/warpkep/cuda/kepler.hpp`                                           | FP32 and FP64 launchers with a shared contract                                         | Public                       |
 | `src/cuda/kepler.cu`                                                        | Kernel`kepler_propagation_soa_kernel<T>`(file-local) and the launcher definition      | Compiled into`warpkep::cuda` |
 | `tests/test_lambert.cpp`                                                    | Lambert analytical cases, Kepler closure, parabolic neighbourhood, failure paths      | Test                         |
 | `examples/cuda_smoke.cu`                                                    | Compile-only kernels covering the internal primitives on the device                   | Example                      |
@@ -124,12 +124,12 @@ This page shows where each piece of the Kepler batch lives and how a call travel
 | `include/warpkep/detail/kepler_cpu.hpp`                                     | `CartesianState`, `KeplerPropagationResult`, scalar propagator `propagate_kepler_cpu` | Internal                     |
 | `include/warpkep/cartesian_soa.hpp`                                         | `CartesianSoAConstView`, `CartesianSoAView` (six pointers, no ownership)              | Public                       |
 | `include/warpkep/kepler_status.hpp`                                         | `KeplerPropagationStatus`, `propagation_status_name`                                  | Public                       |
-| `include/warpkep/cuda/kepler.hpp`                                           | Declaration of`launch_kepler_soa_double` and its contract                             | Public                       |
+| `include/warpkep/cuda/kepler.hpp`                                           | FP32 and FP64 launchers with a shared contract                                         | Public                       |
 | `src/cuda/kepler.cu`                                                        | Kernel`kepler_propagation_soa_kernel<T>` (file-local) and the launcher definition     | Compiled into`warpkep::cuda` |
 | `examples/cuda_smoke.cu`                                                    | Compile-only kernels covering the internal primitives on the device                   | Example                      |
 | `examples/kepler_gpu_smoke.cpp`                                             | Plain C++ program using the library on a 257-trajectory batch                         | Example / GPU test           |
 
-The CUDA Kepler batch launcher uses the shared scalar propagator in FP64.
+The CUDA Kepler batch launchers use the shared scalar propagator in the selected precision.
 
 ## Call path
 

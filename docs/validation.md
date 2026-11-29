@@ -12,7 +12,7 @@ The tests compare results with analytical orbits and independent Kepler propagat
 | Independent Kepler references | Shared cases and JSON comparisons with pykep, heyoka and Barker's equation | Reference CI job |
 | Zero-revolution Lambert | Known conics, time residual and position/velocity Kepler closure | CPU CTest `lambert` |
 | Multi-revolution Lambert | Circular short/long arcs at `M = 0, 1, 2`, polar `M = 1`, ellipse `M = 2`, threshold and failure paths | CPU CTest `lambert_multi_rev` |
-| GPU propagation | Shared conics, block boundaries, invariants, round trips and failures in `test_kepler_gpu.cpp` | Explicit GPU run required |
+| GPU propagation | FP32 and FP64 conics, block boundaries and failures, plus FP64 invariants and round trips | Explicit GPU run required |
 | GPU Lambert | CPU/GPU comparison for both arcs at `M = 0, 1, 2`, including failure statuses | Explicit GPU CTest `lambert_gpu_validation` |
 | Python/CuPy | Analytical mixed batch, empty batch and invalid `mu` in `test_python_cuda.py` | Explicit GPU run required |
 | Documentation example | Compiled C++ example with position/velocity closure and fixed-M enumeration | Documentation CI job |
@@ -78,7 +78,9 @@ compute-sanitizer --tool memcheck --leak-check full --error-exitcode 1 \
   ./build/gpu/warpkep_test_kepler_gpu
 ```
 
-The Kepler GPU test uses batch sizes 1, 255, 256, 257 and 1025 to test block boundaries. It also checks empty batches, mixed valid and invalid inputs, energy and angular momentum drift, and forward/backward propagation. Invariant and round-trip tolerances are `1e-11`; state comparisons use each case's scaled tolerance. Exported GPU samples can be checked with the same independent reference script.
+The Kepler GPU test uses batch sizes 1, 255, 256, 257 and 1025 to test block boundaries in both precisions. It also checks empty batches and mixed valid and invalid inputs. FP64 checks include energy and angular momentum drift and forward/backward propagation at a tolerance of `1e-11`. Exported GPU samples use FP64 and can be checked with the same independent reference script.
+
+FP32 states are compared with CPU FP64 on all 33 shared cases, including the effect of rounding the inputs to FP32. The position and velocity error norms are divided by each case's length and velocity scales. The threshold is `1e-5`, with `2e-4` for the two ten-revolution cases. On the [benchmark GPU](benchmarks.md#example-measurements), the largest scaled errors were `9.34e-5` in position and `1.56e-5` in velocity, both after ten forward revolutions.
 
 The Lambert GPU test checks roots, velocities and statuses against the scalar CPU solver and checks the time-of-flight residual. It includes empty batches, invalid inputs and cases below and near the minimum flight time.
 

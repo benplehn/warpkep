@@ -156,6 +156,8 @@ cudaError_t warpkep::launch_kepler_soa_double(
 );
 ```
 
+For FP32, call `warpkep::launch_kepler_soa_float` with `CartesianSoAConstView<float>`, `const float* durations`, `float mu` and `CartesianSoAView<float>`. Both launchers take the same status and iteration buffers, count and stream.
+
 Each SoA view holds six borrowed pointers, in order `r_x, r_y, r_z, v_x, v_y, v_z`. Every array must have at least `n` elements accessible on the selected device. The caller allocates the buffers, transfers data and waits for completion. Keep the buffers and stream alive until the work finishes. An empty batch accepts null pointers.
 
 The returned `cudaError_t` reports launch errors. Check for asynchronous execution errors when waiting for completion, then read `statuses` for each trajectory's numerical result. See the [memory and execution contract](numerical_contract.md#cuda-batch-memory-and-execution).
