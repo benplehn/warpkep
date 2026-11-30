@@ -1,94 +1,82 @@
-# Benchmarks
-
-The Kepler benchmarks measure serial and parallel CPU propagation and compare CPU and GPU timings. The Lambert benchmark measures batched GPU solves.
+# Benchmarks and validation
 
 ## CPU baseline
 
-```bash
-cmake -S . -B build/bench \
-  -DCMAKE_BUILD_TYPE=Release \
-  -DWARPKEP_BUILD_BENCHMARKS=ON \
-  -DWARPKEP_ENABLE_CUDA=OFF
-cmake --build build/bench --target warpkep_cpu_baseline --parallel 2
-./build/bench/warpkep_cpu_baseline 200000 4 5
+```sh
+cmake -S . -B build/bench-cpu -DCMAKE_BUILD_TYPE=Release -DWARPKEP_BUILD_BENCHMARKS=ON
+cmake --build build/bench-cpu --target warpkep_cpu_baseline --parallel
+./build/bench-cpu/warpkep_cpu_baseline 1048576 16 9
 ```
 
-Arguments are `[count] [threads] [repeats]`, all positive integers. This example runs 200,000 propagations with four threads and five repeats. The benchmark reuses its CPU workers across repetitions and checks serial/parallel agreement outside the measured interval.
+Arguments are batch size, threads and repeats. CPU timings use scalar FP64 propagation with persistent workers. Validation runs outside the timed intervals. Set `-DWARPKEP_BENCHMARK_NATIVE=ON` for host-specific compilation of the Kepler benchmarks with `-march=native`.
 
-Set `-DWARPKEP_BENCHMARK_NATIVE=ON` at configure time to add `-march=native` to both Kepler benchmark executables when built. Use a Release build for the timing comparison and record the CPU model and available logical CPUs with the results.
+## CUDA benchmarks
 
-## CPU/GPU comparison
-
-On a CUDA machine:
-
-```bash
-cmake -S . -B build/bench-gpu \
-  -DCMAKE_BUILD_TYPE=Release \
-  -DWARPKEP_BUILD_BENCHMARKS=ON \
-  -DWARPKEP_BENCHMARK_NATIVE=ON \
-  -DWARPKEP_ENABLE_CUDA=ON \
-  -DCMAKE_CUDA_ARCHITECTURES=native
-cmake --build build/bench-gpu --target warpkep_kepler_benchmark --parallel 2
+```sh
+cmake -S . -B build/bench-gpu -DCMAKE_BUILD_TYPE=Release \
+  -DWARPKEP_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=native \
+  -DWARPKEP_BUILD_BENCHMARKS=ON -DWARPKEP_BENCHMARK_NATIVE=ON
+cmake --build build/bench-gpu --target warpkep_kepler_benchmark warpkep_lambert_benchmark --parallel
 ./build/bench-gpu/warpkep_kepler_benchmark --threads 16 \
   > build/bench-gpu/fp64.csv 2> build/bench-gpu/fp64.log
-./build/bench-gpu/warpkep_kepler_benchmark --fp32 --threads 16 \
+./build/bench-gpu/warpkep_kepler_benchmark --threads 16 --fp32 \
   > build/bench-gpu/fp32.csv 2> build/bench-gpu/fp32.log
-```
-
-Both runs use the same workload and eight batch sizes from 1 to 1,048,576. The CPU baseline uses a scalar FP64 solve for each trajectory and distributes trajectories across threads. Use `--threads N` to choose a limit from 1 to 256. The default is the hardware concurrency hint within that range. Each batch uses at most one thread per trajectory. Parallel CPU timing includes dispatch and waiting for existing workers. Each CSV has the same columns, and the timing logs identify the GPU precision and thread limit.
-
-| CSV column | Meaning |
-| --- | --- |
-| `n`, `threads` | Batch size and CPU parallelism |
-| `cpu_serial_ms` | Median serial CPU propagation time |
-| `cpu_parallel_ms` | Median parallel CPU propagation time |
-| `gpu_kernel_ms` | Per-launch kernel time measured with CUDA events on resident data |
-| `gpu_total_ms` | Input transfer, one launch, output/status/iteration transfers and synchronization |
-| `max_error_r`, `max_error_v` | Maximum Euclidean position/velocity errors against CPU FP64 in normalized units |
-
-GPU memory and pinned host buffers are allocated before timing. After a one-second warm-up, the program takes nine samples, with 32 launches per kernel timing sample. The measurement including transfers excludes allocation and CPU conversion from AoS to SoA. It does not include the Python/CuPy wrapper's allocation and binding costs.
-
-The CPU and GPU use the same propagation code. Their agreement helps catch execution errors; the separate [reference comparisons](validation.md#independent-kepler-references) check numerical accuracy independently.
-
-### Example measurements
-
-The measurements ran on a shared KVM guest with 16 vCPUs on an AMD Ryzen Threadripper PRO 9965WX, one thread per guest core, and a shared NVIDIA RTX PRO 6000 Blackwell Workstation Edition GPU. The measurements used GCC 13.3 (`-O3 -march=native`), CUDA 12.8.93, and commit `57163cc`.
-
-For 1,048,576 trajectories, the standalone CPU benchmark measured 85.8, 43.1, 23.3, 15.6, and 15.8 ms with 2, 4, 8, 12, and 16 threads respectively. At 16 threads, the generic Release build took 17.2 ms with either worker strategy, rounded to one decimal place. The earlier two-thread cap applied to the combined benchmark at commit `7723601`.
-
-With `-march=native`, GCC's vectorization report still marked the outer loop over trajectories as a missed optimization.
-
-The combined benchmark measured these medians in milliseconds for the same batch size. The FP32 row compares GPU FP32 with the multithreaded CPU FP64 baseline.
-
-| GPU precision | CPU FP64, serial | CPU FP64, 16 threads | GPU kernel | GPU with transfers |
-| --- | ---: | ---: | ---: | ---: |
-| FP64 | 168.7 | 13.38 | 12.76 | 14.86 |
-| FP32 | 168.8 | 11.79 | 0.295 | 1.423 |
-
-Across the four combined runs, the 16-thread CPU median ranged from 11.74 to 14.40 ms. The two FP64 kernel medians were 12.76 and 12.81 ms. Both FP32 kernel medians rounded to 0.295 ms.
-
-Across the eight FP32 batches, the maximum position and velocity errors against CPU FP64 were `5.42e-6` and `1.69e-5` in normalized units.
-
-## Lambert batches on CUDA
-
-Configure `build/bench-gpu` as above and run the Lambert target on a CUDA machine.
-
-```bash
-cmake --build build/bench-gpu --target warpkep_lambert_benchmark --parallel 2
 ./build/bench-gpu/warpkep_lambert_benchmark
 ```
 
-The benchmark repeats the same one-revolution short transfer in batches of 524,288, 1,048,576 and 524,288. After one warm-up launch per batch size, it reports median time per batch and transfers per second from nine samples of 32 launches. CUDA events measure work with arrays already on the GPU. Each transfer must return two solutions and a complete result. For comparisons of the numerical values, see [GPU validation](validation.md#gpu-execution).
+The Kepler benchmark uses the same eight batch sizes and FP64 CPU reference in both runs. `--threads N` sets a limit of 1 to 256 and defaults to the hardware concurrency hint within that range.
 
-## Reporting a result
+| CSV fields | Measurement |
+| --- | --- |
+| `n`, `threads` | Batch size and CPU thread count |
+| `cpu_serial_ms`, `cpu_parallel_ms` | Median CPU times. Parallel timing includes dispatch and completion for existing workers |
+| `gpu_kernel_ms` | CUDA event timing with data resident |
+| `gpu_total_ms` | Transfer in, one launch, transfer out and synchronization |
+| `max_error_r`, `max_error_v` | Maximum position and velocity errors against CPU FP64 in normalized units |
 
-Publish the CSV and metadata together, including:
+Kepler uses nine samples after warm-up, with 32 launches per kernel sample. Timings exclude allocation, input packing and Python wrapper costs. Lambert times the resident FP64 kernel for one repeated short-arc, one-revolution case with two solutions.
 
-- Source commit, compiler, build flags and arithmetic mode.
-- CPU model, thread count, GPU model, driver and CUDA toolkit.
-- Batch size, precision, input distribution and solver settings.
-- Warm-up, number of repeats, use of medians, and success/failure counts.
-- Accuracy checks and observed errors, using comparable inputs and tolerances for each method.
-- Kernel time with data already on the GPU, time including transfers, and full application time where available.
+### Example measurements
 
-Wait for asynchronous work to finish before stopping the timer. Timing the host launch call alone measures submission overhead. State which costs are included so readers can judge whether a measured speedup applies to their workload.
+Medians for 1,048,576 trajectories on a shared KVM guest with 16 vCPUs (AMD Ryzen Threadripper PRO 9965WX) and a shared RTX PRO 6000 Blackwell Workstation Edition. Build `57163cc`, GCC 13.3 with `-O3 -march=native`, CUDA 12.8.93. GCC reported that the CPU loop over trajectories remained scalar.
+
+| GPU precision | CPU FP64, serial | CPU FP64, 16 threads | GPU kernel | GPU with transfers |
+| --- | ---: | ---: | ---: | ---: |
+| FP64 | 168.7 ms | 13.38 ms | 12.76 ms | 14.86 ms |
+| FP32 | 168.8 ms | 11.79 ms | 0.295 ms | 1.423 ms |
+
+The FP32 row compares GPU FP32 with multithreaded CPU FP64. Across four runs, the 16-thread CPU median ranged from 11.74 to 14.40 ms. Across the eight FP32 batch sizes, the maximum normalized errors were `5.42e-6` in position and `1.69e-5` in velocity.
+
+## Validation
+
+Run the [CPU tests](https://github.com/benplehn/warpkep/blob/main/README.md#build-and-test-on-cpu) for analytical Kepler and Lambert cases. Lambert checks cover both arcs, flight-time residuals, arrival states, and the multirevolution threshold and partial-failure cases. CPU/GPU agreement tests the shared implementation. The independent comparisons cover Kepler.
+
+### GPU execution
+
+After the [CUDA build](index.md#c-cuda), run on an NVIDIA GPU:
+
+```sh
+ctest --test-dir build/gpu -L gpu --output-on-failure
+./build/gpu/warpkep_test_kepler_gpu --samples build/gpu/gpu_samples.json
+compute-sanitizer --tool memcheck --leak-check full --error-exitcode 1 \
+  ./build/gpu/warpkep_test_kepler_gpu
+python -m pytest -q tests/test_python_cuda.py tests/test_python_rendezvous.py
+```
+
+The pytest runs require the CUDA-enabled Python package. Kepler tests cover both precisions, block boundaries, empty and mixed batches, plus FP64 conserved quantities and round trips. FP32 checks compare 33 cases against CPU FP64 with scaled error limits of `1e-5`, or `2e-4` for the two ten-revolution cases. On the benchmark GPU, the largest scaled position and velocity errors were `9.34e-5` and `1.56e-5` after ten forward revolutions. Lambert GPU tests check roots, velocities, residuals and statuses against CPU FP64 for both arcs at `M = 0, 1, 2`.
+
+### Independent Kepler references
+
+The comparison uses FP64 samples, pykep 3.0.1, heyoka.py 7.10.1 and Barker's equation for exact parabolic cases.
+
+```sh
+cmake --build build/cpu --target warpkep_cpu_samples
+./build/cpu/warpkep_cpu_samples > build/cpu/propagation_samples.json
+docker build --platform linux/amd64 -f docker/Dockerfile.references -t warpkep-references:dev docker
+docker run --rm --platform linux/amd64 -v "$PWD:/workspace:ro" -w /workspace \
+  warpkep-references:dev python validation/compare_cpu_references.py build/cpu/propagation_samples.json
+```
+
+The comparison reports six known pykep divergences near or at the parabolic limit. heyoka must pass all cases. The same script accepts the FP64 samples exported by the GPU tests.
+
+Hosted CI runs the CPU and independent reference checks and compiles CUDA. For new measurements, record the source revision, hardware, compiler flags, workload, precision, timing scope and observed errors.

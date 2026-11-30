@@ -1,59 +1,37 @@
 # warpkep
 
-**Kepler propagation and Lambert transfers for orbital computation.**
+C++17 and CUDA solvers for two-body Kepler propagation and Lambert transfers. See the [README](https://github.com/benplehn/warpkep/blob/main/README.md#build-and-test-on-cpu) for the CPU build and trajectory examples.
 
-warpkep provides Kepler propagation and Lambert transfers on CPU and GPU. The library is written in C++17 and CUDA. Python users can run both types of batch through CuPy.
+## C++ CUDA
 
-Start with [installation](installation.md) and the [quickstart](quickstart.md). The [Lambert guide](lambert.md) explains how to request a revolution count and work with the two solution branches.
+With CMake 3.24+, a CUDA toolkit, a supported host compiler and a compatible NVIDIA GPU:
 
-## What is available
-
-| Component | Runs on | Interface | Status |
-| --- | --- | --- | --- |
-| Kepler propagation | CPU; shared primitives compile for CUDA | Internal C++ templates, FP32 / FP64 | Implemented; FP64 checked against independent references |
-| Kepler batches | NVIDIA GPU | C++ CUDA, FP32 / FP64 | Experimental |
-| Kepler batches | NVIDIA GPU | Python/CuPy, `float64` | Experimental, synchronous |
-| Lambert, `M = 0` | CPU | Internal C++, FP64 | Short and long arcs; elliptic, parabolic and hyperbolic test cases |
-| Lambert, `M > 0` | CPU | Internal C++, FP64 | Left/right branch solving; analytical coverage at `M = 1, 2` |
-| Lambert batches | NVIDIA GPU | C++ CUDA and Python/CuPy, FP64 | Experimental, fixed revolution count and arc per batch |
-
-```{note}
-Version **0.1.0.dev0** is under development. Interfaces under `warpkep/detail/` may change.
+```sh
+cmake -S . -B build/gpu -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON \
+  -DWARPKEP_ENABLE_CUDA=ON -DWARPKEP_RUN_GPU_TESTS=ON \
+  -DCMAKE_CUDA_ARCHITECTURES=native
+cmake --build build/gpu --parallel
+ctest --test-dir build/gpu --output-on-failure
 ```
 
-```{toctree}
-:caption: Get started
-:maxdepth: 1
+In another CMake project, use `add_subdirectory(warpkep)` and link `warpkep` for CPU or `warpkep::cuda` for CUDA. For compile-only builds, set the target architecture explicitly and leave GPU tests off. The [CI workflow](https://github.com/benplehn/warpkep/blob/main/.github/workflows/ci.yml) has a Docker example.
 
-installation
-quickstart
+## Python and CuPy
+
+Python 3.10+ is required. `python -m pip install .` installs the CPU package with `warpkep.version()`. For the numerical APIs, install [compatible CuPy](https://docs.cupy.dev/en/stable/install.html) and build the CUDA extension:
+
+```sh
+python -m pip install . \
+  -Ccmake.define.WARPKEP_ENABLE_CUDA=ON \
+  -Ccmake.define.CMAKE_CUDA_ARCHITECTURES=native \
+  -Ccmake.define.BUILD_TESTING=OFF
 ```
 
-```{toctree}
-:caption: Guides
-:maxdepth: 1
-
-lambert
-python_cuda
-trajectory_examples
-```
+The [Python API](api.md#pythoncupy) includes a runnable propagation example. The flyby scripts also use NumPy, and `flyby_search.py` uses SciPy.
 
 ```{toctree}
-:caption: Reference
 :maxdepth: 1
 
 api
-numerical_contract
-```
-
-```{toctree}
-:caption: Development
-:maxdepth: 1
-
-architecture
-validation
 benchmarks
-contributing
-roadmap
-references
 ```
