@@ -47,6 +47,26 @@ Medians for 1,048,576 trajectories on a shared KVM guest with 16 vCPUs (AMD Ryze
 
 The FP32 row compares GPU FP32 with multithreaded CPU FP64. Across four runs, the 16-thread CPU median ranged from 11.74 to 14.40 ms. Across the eight FP32 batch sizes, the maximum normalized errors were `5.42e-6` in position and `1.69e-5` in velocity.
 
+## End-to-end flyby search
+
+The benchmark starts with candidate arrival dates and ends with the best admissible trajectory. Both methods include the periapsis check and total Δv. The validation compares flyby dates, verdicts, periapses and costs before timing.
+
+Use a CUDA-enabled warpkep build with CuPy and SciPy. [Python setup](index.md#python-and-cupy)
+
+```sh
+python benchmarks/flyby_search_benchmark.py --sizes 3 30 300 --warmup 2 --repeats 5
+```
+
+Measured at commit `74fc943385e4` on a shared NVIDIA RTX PRO 6000 Blackwell Workstation Edition with CuPy 14.2.0. Each method used two warm-ups and five timed trials, with GPU synchronization before and after each trial. The table shows medians from a run without Nsight.
+
+| Arrival dates | Brent (ms) | Batched bisection (ms) | Brent / batched |
+| ---: | ---: | ---: | ---: |
+| 3 | 24.884 | 28.874 | 0.862× |
+| 30 | 249.939 | 29.071 | 8.598× |
+| 300 | 2474.858 | 47.701 | 51.882× |
+
+Brent had the lower median at three dates. Both methods selected an arrival at 1,010 s with a total Δv of 6.008701 km/s for all three batch sizes.
+
 ## Validation
 
 Run the [CPU tests](https://github.com/benplehn/warpkep/blob/main/README.md#build-and-test-on-cpu) for analytical Kepler and Lambert cases. Lambert checks cover both arcs, flight-time residuals, arrival states, and the multirevolution threshold and partial-failure cases. CPU/GPU agreement tests the shared implementation. The independent comparisons cover Kepler.
