@@ -100,11 +100,31 @@ def compute_points_a_and_c():
     return r_a, r_c
 
 
+def _propagate_b(t_b):
+    t_b = cp.asarray(t_b, dtype=cp.float64)
+    state_b_ref = cp.asarray(STATE_B_T0, dtype=cp.float64)
+    return warpkep.propagate_kepler(
+        tile_column(state_b_ref, t_b.size), t_b, mu=MU_CENTRAL
+    )
+
+
 def compute_states_of_b(t_b):
     """Calcule l'état du corps B à chaque date de survol."""
-    state_b_ref = cp.asarray(STATE_B_T0, dtype=cp.float64)
-    b_at_t0 = tile_column(state_b_ref, t_b.size)
-    return propagate(b_at_t0, t_b)
+    states, statuses, _ = _propagate_b(t_b)
+    assert cp.all(statuses == 0).item(), f"échec de propagation : {statuses}"
+    return states
+
+
+def _solve_flyby_batch(r_a, r_c_columns, r_b, tof_in, tof_out):
+    # Les n arcs A → B précèdent les n arcs B → C dans le même lot.
+    departures = cp.ascontiguousarray(
+        cp.concatenate((tile_column(r_a, r_b.shape[1]), r_b), axis=1)
+    )
+    arrivals = cp.ascontiguousarray(cp.concatenate((r_b, r_c_columns), axis=1))
+    durations = cp.concatenate((tof_in, tof_out))
+    return warpkep.solve_lambert(
+        departures, arrivals, durations, mu=MU_CENTRAL, revolutions=0, long_arc=False
+    )
 
 
 def solve_both_arcs(r_a, r_c, r_b, t_b, t_c=T_C):
@@ -119,15 +139,9 @@ def solve_both_arcs(r_a, r_c, r_b, t_b, t_c=T_C):
     tof_out = t_c - t_b   # durée de B → C
     assert cp.all((tof_in > 0.0) & (tof_out > 0.0)).item()
 
-    # Les 2n problèmes de Lambert sont rangés dans un seul lot GPU :
-    #   colonnes 0 … n-1   : A → B(t_b)
-    #   colonnes n … 2n-1  : B(t_b) → C
-    departures = cp.ascontiguousarray(cp.concatenate((tile_column(r_a, n), r_b), axis=1))
-    arrivals = cp.ascontiguousarray(cp.concatenate((r_b, tile_column(r_c, n)), axis=1))
-    durations = cp.concatenate((tof_in, tof_out))
-
-    # revolutions=0 et long_arc=False : on cherche l'orbite directe (arc court, moins d'un tour complet). Il y a alors une seule solution par problème
-    v_depart, v_arrive, _, branch_statuses, _, lambert_statuses, _, solution_count, complete = warpkep.solve_lambert(departures, arrivals, durations, mu=MU_CENTRAL, revolutions=0, long_arc=False,)
+    v_depart, v_arrive, _, branch_statuses, _, lambert_statuses, _, solution_count, complete = (
+        _solve_flyby_batch(r_a, tile_column(r_c, n), r_b, tof_in, tof_out)
+    )
     assert cp.all(lambert_statuses == 0).item(), lambert_statuses
     assert cp.all(solution_count == 1).item(), solution_count
     assert cp.all(complete == 1).item(), complete
@@ -159,12 +173,79 @@ def flyby_residual_at(t, r_a, r_c, t_c=T_C):
     return (speed_out - speed_in).item()
 
 
+def flyby_residual_batch(t_b, r_a, r_c_columns, t_c):
+    """Renvoie les N résidus sur le GPU pour les dates CuPy t_b et t_c de forme (N,).
+
+    r_c_columns contient les positions de C aux dates t_c, de forme (3, N).
+    Un échec de propagation ou de Lambert donne NaN pour la date concernée.
+    """
+    t_b = cp.asarray(t_b, dtype=cp.float64)
+    t_c = cp.asarray(t_c, dtype=cp.float64)
+    if t_b.ndim != 1 or t_c.shape != t_b.shape or r_c_columns.shape != (3, t_b.size):
+        raise ValueError("Il faut une date t_b, une date t_c et une position de C par colonne.")
+
+    n = t_b.size
+    state_b, b_statuses, _ = _propagate_b(t_b)
+    (
+        v_depart, v_arrive, _, branch_statuses, _, statuses, _, solution_count, complete
+    ) = _solve_flyby_batch(r_a, r_c_columns, state_b[:3], t_b - T_A, t_c - t_b)
+
+    v_b = state_b[3:]
+    speed_in = cp.linalg.norm(v_arrive[0, :, :n] - v_b, axis=0)
+    speed_out = cp.linalg.norm(v_depart[0, :, n:] - v_b, axis=0)
+    arc_ok = (statuses == 0) & (branch_statuses[0] == 0) & (solution_count == 1) & (complete == 1)
+    return cp.where((b_statuses == 0) & arc_ok[:n] & arc_ok[n:], speed_out - speed_in, cp.nan)
+
+
+def bisect_flyby_dates(r_a, r_c_columns, t_c):
+    """Cherche en 36 tours une date t_b par arrivée et renvoie le tableau sur le GPU.
+
+    Une racine exacte reste figée. Un intervalle sans racine encadrée ou dont
+    un résidu nécessaire est non fini donne NaN.
+    """
+    t_c = cp.asarray(t_c, dtype=cp.float64)
+    lo = cp.full(t_c.shape, T_B_BRACKET[0], dtype=cp.float64)
+    hi = cp.full_like(lo, T_B_BRACKET[1])
+    f_lo = flyby_residual_batch(lo, r_a, r_c_columns, t_c)
+    f_hi = flyby_residual_batch(hi, r_a, r_c_columns, t_c)
+
+    root_lo = f_lo == 0.0
+    root_hi = f_hi == 0.0
+    bracketed = cp.isfinite(f_lo) & cp.isfinite(f_hi) & (cp.signbit(f_lo) != cp.signbit(f_hi))
+    valid = root_lo | root_hi | bracketed
+    lo = cp.where(root_hi & ~root_lo, hi, lo)
+    hi = cp.where(root_lo, lo, hi)
+
+    for _ in range(36):
+        mid = (lo + hi) / 2
+        f_mid = flyby_residual_batch(mid, r_a, r_c_columns, t_c)
+        active = valid & (lo != hi)
+        finite = cp.isfinite(f_mid)
+        valid &= ~active | finite
+        active &= finite
+
+        exact = f_mid == 0.0
+        same_sign = cp.signbit(f_mid) == cp.signbit(f_lo)
+        move_lo = active & (exact | same_sign)
+        move_hi = active & (exact | ~same_sign)
+        lo = cp.where(move_lo, mid, lo)
+        f_lo = cp.where(move_lo, f_mid, f_lo)
+        hi = cp.where(move_hi, mid, hi)
+
+    return cp.where(valid, (lo + hi) / 2, cp.nan)
+
+
 def circular_velocity_xy(position):
     """Vitesse circulaire prograde au point donné dans le plan xy."""
     x, y, _ = position
     radius = cp.linalg.norm(position)
     tangent = cp.stack((-y, x, cp.zeros_like(x))) / radius
     return cp.sqrt(MU_CENTRAL / radius) * tangent
+
+
+def states_of_c_at(t_c, state_c_ref):
+    """Propage l'état de référence de C à T_C vers les N dates CuPy t_c."""
+    return propagate(tile_column(state_c_ref, t_c.size), t_c - T_C)
 
 
 def state_of_c_at(t_c, state_c_ref):
