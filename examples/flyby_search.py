@@ -131,8 +131,12 @@ def solve_both_arcs(r_a, r_c, r_b, t_b, t_c=T_C):
     """Résoudre A → B et B → C par Lambert pour chaque date t_b.
 
     t_c : date d'arrivée en C (s), T_C par défaut.
+    r_c : position commune (3,) ou positions de C par date, de forme (3, N).
     """
     n = t_b.size
+    r_c_columns = tile_column(r_c, n) if r_c.ndim == 1 else r_c
+    if r_c_columns.shape != (3, n):
+        raise ValueError("Il faut une position de C par colonne.")
 
     # Durées de vol de chaque arc, elles doivent être strictement positives
     tof_in = t_b - T_A    # durée de A → B
@@ -140,7 +144,7 @@ def solve_both_arcs(r_a, r_c, r_b, t_b, t_c=T_C):
     assert cp.all((tof_in > 0.0) & (tof_out > 0.0)).item()
 
     v_depart, v_arrive, _, branch_statuses, _, lambert_statuses, _, solution_count, complete = (
-        _solve_flyby_batch(r_a, tile_column(r_c, n), r_b, tof_in, tof_out)
+        _solve_flyby_batch(r_a, r_c_columns, r_b, tof_in, tof_out)
     )
     assert cp.all(lambert_statuses == 0).item(), lambert_statuses
     assert cp.all(solution_count == 1).item(), solution_count

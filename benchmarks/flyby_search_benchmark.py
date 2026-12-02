@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples"))
 import flyby_search as fs  
 
 T_C_WINDOW = (990.0, 1010.0)  # fenêtre des dates d'arrivée (s)
-REFERENCE_DV = 6.008701       # meilleur Δv total du TD16 pour 3 dates (km/s)
+REFERENCE_DV = 6.008701       # meilleur Δv total pour 3 dates (km/s)
 
 
 def arrival_dates(n):
@@ -76,6 +76,47 @@ def main():
     r_a, r_c = fs.compute_points_a_and_c()
     state_c_ref = cp.ascontiguousarray(cp.concatenate((r_c, fs.circular_velocity_xy(r_c))))
 
+    # Vérifier les dates de survol avant le chronométrage.
+    dates = [990.0, 1000.0, 1010.0]
+    reference = [fs.evaluate_arrival(t_c, r_a, state_c_ref) for t_c in dates]
+    assert all(row is not None and row["feasible"] for row in reference)
+
+    t_c_gpu = cp.asarray(dates, dtype=cp.float64)
+    states_c = fs.states_of_c_at(t_c_gpu, state_c_ref)
+    r_c_columns = states_c[:3]
+    roots_gpu = fs.bisect_flyby_dates(r_a, r_c_columns, t_c_gpu)
+    roots_brent = np.array([row["t_b"] for row in reference])
+    roots_batch = roots_gpu.get()
+    np.testing.assert_allclose(roots_batch, roots_brent, rtol=0.0, atol=1e-6)
+    print("Écart maximal sur t_B (s) :", np.max(np.abs(roots_batch - roots_brent)), file=log)
+
+    # Vérifier le survol et le coût avant le chronométrage.
+    state_b = fs.compute_states_of_b(roots_gpu)
+    v_dep_a, v_in, v_out, v_arr_c = fs.solve_both_arcs(
+        r_a, r_c_columns, state_b[:3], roots_gpu, t_c_gpu
+    )
+    v_a = fs.circular_velocity_xy(r_a)[:, None]
+    dv_total = (
+        cp.linalg.norm(v_dep_a - v_a, axis=0)
+        + cp.linalg.norm(states_c[3:] - v_arr_c, axis=0)
+    ).get()
+    v_b_host, v_in_host, v_out_host = cp.stack((state_b[3:], v_in, v_out)).get()
+
+    for i, row in enumerate(reference):
+        feasible, r_p = fs.check_flyby(
+            v_b_host[:, i], v_in_host[:, i], v_out_host[:, i],
+            mu_b=fs.MU_B, r_min=fs.R_MIN, speed_atol=1e-8,
+        )
+        assert feasible == row["feasible"], f"Verdict différent à t_C = {dates[i]:g} s"
+        assert r_p is not None and row["r_p"] is not None, f"Périastre absent à t_C = {dates[i]:g} s"
+        assert abs(r_p - row["r_p"]) < 1e-3, f"Écart de périastre à t_C = {dates[i]:g} s"
+        assert abs(dv_total[i] - row["dv_total"]) < 1e-8, f"Écart de Δv à t_C = {dates[i]:g} s"
+
+    best_index = int(np.argmin(dv_total))
+    assert dates[best_index] == 1010.0
+    assert round(float(dv_total[best_index]), 6) == REFERENCE_DV
+    print(f"t_C = {dates[best_index]:g} s, Δv = {dv_total[best_index]:.6f} km/s", file=log)
+
     print("n_dates,solved,admissible,evaluations,best_t_c,best_dv, median_ms,min_ms,max_ms,median_ms_per_date")
     for n in args.sizes:
         t_c_values = arrival_dates(n)
@@ -86,7 +127,7 @@ def main():
         if n == 3:
             assert abs(best["dv_total"] - REFERENCE_DV) < 1e-6, best["dv_total"]
             assert best["t_c"] == 1010.0, best["t_c"]
-            print(f"n = 3 : Δv = {best['dv_total']:.6f} km/s, contrôle TD16 OK", file=log)
+            print(f"n = 3 : Δv = {best['dv_total']:.6f} km/s, contrôle OK", file=log)
 
         # 2. Échauffement
         for _ in range(args.warmup):
