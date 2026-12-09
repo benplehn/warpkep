@@ -75,6 +75,21 @@ def periapsis_radius(speed_inf, deflection_rad, mu):
     """r_p théorique pour une déviation donnée."""
     return (mu / speed_inf**2) * ((1 / math.sin(deflection_rad / 2)) - 1)
 
+def vehicle_state_at_d(r_c, v_out_c):
+    """Propage le véhicule après le deuxième survol."""
+    states = cp.concatenate((r_c, v_out_c)) # (6,) car chacun est (3,)
+    states_contiguous_c = as_columns(states) # (6, 1)
+
+    out = propagate(states_contiguous_c, [T_D - T_C]) # (6, 1)
+
+    r_d = out[:3, 0] #(3,)
+    v_in_d = out[3:, 0] # (3,)
+
+    return r_d, v_in_d
+
+
+
+
 
 def main():
     # Arrivée en C
@@ -122,7 +137,15 @@ def main():
     assert abs(r_p - r_p_theory) < 1e-6, r_p - r_p_theory
     print(f"Survol de C admissible : r_p = {r_p:.1f} km ≥ {R_MIN_C:.0f} km.")
 
+    # Arc C → D
+    r_d, v_in_d = vehicle_state_at_d(r_c, v_out_c)
+    print(f"r_d      = {fmt(r_d.get())} km")
+    print(f"v_in,D   = {fmt(v_in_d.get())} km/s")
 
+    assert r_d.shape == (3,) and v_in_d.shape == (3,)
+    assert abs(r_d[2].item()) < 1e-9, "r_d sort du plan xy"
+    assert abs(v_in_d[2].item()) < 1e-12, "v_in,D sort du plan xy"
+    print("Contrôle OK : le mouvement reste dans le plan xy.")
 
 if __name__ == "__main__":
     main()
