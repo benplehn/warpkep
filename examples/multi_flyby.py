@@ -1,3 +1,4 @@
+import warpkep
 import cupy as cp
 import math 
 from flyby import check_flyby
@@ -8,9 +9,12 @@ from flyby_search import (
     propagate, #propage de t=0 jusquà la date demande
     circular_velocity_xy, #vitesse propre du corps C
     fmt, #affichage
+    V_BEFORE_FLYBY, 
+    MU_CENTRAL, 
+    compute_points_a_and_c,
 )
 
-
+T_A = -1000.0   # départ (s)
 T_B = 0.0      # premier survol (s)
 T_C = 1000.0   # deuxième survol (s)
 T_D = 2000.0   # arrivée (s)
@@ -88,7 +92,22 @@ def vehicle_state_at_d(r_c, v_out_c):
     return r_d, v_in_d
 
 
+def solve_three_arcs(r_a, r_b, r_c, r_d):
+    """Résout simultanément les trois arcs Lambert sur GPU
+    Retourne (v_depart, v_arrive), de forme (3, 3) : la colonne j correspond à l'arc j
+    """
+    departures = as_columns(r_a, r_b, r_c) # (3,3)
+    arrivals = as_columns(r_b, r_c, r_d) # (3,3)
+    durations = cp.asarray([T_B - T_A, T_C - T_B, T_D - T_C], dtype=cp.float64) # (3,)
+    v_depart, v_arrive, _, branch_statuses, _, statuses, _, solution_count, complete = warpkep.solve_lambert(departures, arrivals, durations, mu=MU_CENTRAL, revolutions=0, long_arc=False)
 
+    # Mêmes vérifications que solve_both_arcs dans flyby_search
+    assert cp.all(statuses == 0).item(), statuses
+    assert cp.all(solution_count == 1).item(), solution_count
+    assert cp.all(complete == 1).item(), complete
+    assert cp.all(branch_statuses[0] == 0).item(), branch_statuses[0]
+
+    return v_depart[0], v_arrive[0] # branche 0 → (3, 3) chacun
 
 
 def main():
@@ -146,6 +165,27 @@ def main():
     assert abs(r_d[2].item()) < 1e-9, "r_d sort du plan xy"
     assert abs(v_in_d[2].item()) < 1e-12, "v_in,D sort du plan xy"
     print("Contrôle OK : le mouvement reste dans le plan xy.")
+
+
+    # Reconstruction par Lambert : on ne garde que les positions et les dates
+    r_a, _ = compute_points_a_and_c()   # le 2e retour est r_c, qu'on a déjà
+    r_b = cp.asarray(R_FLYBY, dtype=cp.float64)
+
+    v_depart, v_arrive = solve_three_arcs(r_a, r_b, r_c, r_d)
+
+    # (nom, vitesse retrouvée par Lambert, vitesse construite avant)
+    checks = [
+        ("arrivée en B", v_arrive[:, 0], cp.asarray(V_BEFORE_FLYBY, dtype=cp.float64)),
+        ("départ de B",  v_depart[:, 1], cp.asarray(V_AFTER_FLYBY, dtype=cp.float64)),
+        ("arrivée en C", v_arrive[:, 1], v_in_c),
+        ("départ de C",  v_depart[:, 2], v_out_c),
+        ("arrivée en D", v_arrive[:, 2], v_in_d),
+    ]
+    for name, lambert, reference in checks:
+        error = cp.linalg.norm(lambert - reference).item()
+        print(f"{name:13s} : {fmt(lambert.get())} km/s   écart = {error:.2e}")
+        cp.testing.assert_allclose(lambert, reference, atol=1e-8, rtol=0)
+    print("Contrôle OK : Lambert retrouve les 5 vitesses de la trajectoire.")
 
 if __name__ == "__main__":
     main()
