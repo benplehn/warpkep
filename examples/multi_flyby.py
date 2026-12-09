@@ -1,5 +1,6 @@
 import cupy as cp
 import math 
+from flyby import check_flyby
 from flyby_search import (
     R_FLYBY, #position de survol de B (km)
     V_AFTER_FLYBY, #vitesse du vehicule juste après le survol de B (km/s)
@@ -17,6 +18,8 @@ T_D = 2000.0   # arrivée (s)
 V_INF_EXPECTED = 3.050819   # km/s
 DEFLECTION_C = math.pi / 3  # déviation imposée au survol de C (rad), soit 60°
 
+MU_C = 90_000.0   # km³/s²
+R_MIN_C = 4000.0  # km
 
 # 3 regles slicing
 # 1) On separe les axes apr des virgules et attention, out[:3] veut donc dire exactement out[:3, :].
@@ -66,7 +69,12 @@ def v_out_at_c(v_c, v_inf_out):
 
 def check_flyby_at_c(v_c, v_in_c, v_out_c):
     """Le survol de C est-il admissible ? Retourne (feasible, r_p)."""
-    return check_flyby()
+    return check_flyby(v_c.get(), v_in_c.get(), v_out_c.get(), mu_b=MU_C, r_min=R_MIN_C, speed_atol=1e-8)
+
+def periapsis_radius(speed_inf, deflection_rad, mu):
+    """r_p théorique pour une déviation donnée."""
+    return (mu / speed_inf**2) * ((1 / math.sin(deflection_rad / 2)) - 1)
+
 
 def main():
     # Arrivée en C
@@ -102,6 +110,17 @@ def main():
     assert abs(speed_out - speed_in) < 1e-12, speed_out - speed_in
     assert abs(angle_deg - 60.0) < 1e-9, angle_deg
     print("Contrôles OK : norme de v∞ conservée, déviation de 60°.")
+
+    # Faisabilité physique du survol de C
+    feasible, r_p = check_flyby_at_c(v_c, v_in_c, v_out_c)
+    r_p_theory = periapsis_radius(speed_in, DEFLECTION_C, MU_C)
+    print(f"r_p (check_flyby) = {r_p:.3f} km")
+    print(f"r_p (formule)     = {r_p_theory:.3f} km")
+
+    assert feasible, f"survol de C refusé, r_p = {r_p}"
+    assert abs(r_p - 9670.0) < 1.0, r_p
+    assert abs(r_p - r_p_theory) < 1e-6, r_p - r_p_theory
+    print(f"Survol de C admissible : r_p = {r_p:.1f} km ≥ {R_MIN_C:.0f} km.")
 
 
 
