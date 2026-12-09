@@ -1,5 +1,5 @@
 import cupy as cp
-
+import math 
 from flyby_search import (
     R_FLYBY, #position de survol de B (km)
     V_AFTER_FLYBY, #vitesse du vehicule juste après le survol de B (km/s)
@@ -15,7 +15,7 @@ T_C = 1000.0   # deuxième survol (s)
 T_D = 2000.0   # arrivée (s)
 
 V_INF_EXPECTED = 3.050819   # km/s
-
+DEFLECTION_C = math.pi / 3  # déviation imposée au survol de C (rad), soit 60°
 
 
 # 3 regles slicing
@@ -45,9 +45,9 @@ def v_inf_in_at_c(v_in_c, v_c):
     return v_in_c - v_c
 
 
-def rotate(vector, angle_rad):
-    """Fait tourner un angle 3D d'un angle angle_rad (rad) autour de l'axe z."""
-    c, s = math.cos(angle_rad), math-sin(angle_rad)
+def rotate_xy(vector, angle_rad):
+    """Fait tourner un vecteur d'un angle angle_rad (rad) autour de l'axe z."""
+    c, s = math.cos(angle_rad), math.sin(angle_rad)
 
     rotation = cp.array([
         [c, -s, 0.0],
@@ -58,31 +58,50 @@ def rotate(vector, angle_rad):
 
 def v_inf_out_at_c(v_inf_in, deflection_rad):
     """Vitesse asymptotique sortante au deuxième survol : v∞,C⁺."""
-    return rotate(v_inf_in, deflection_rad)
+    return rotate_xy(v_inf_in, deflection_rad)
 
 def v_out_at_c(v_c, v_inf_out):
     """Vitesse du véhicule après le survol de C, dans le repère central."""
-    return v_inf_out + v_C
+    return v_inf_out + v_c
 
+def check_flyby_at_c(v_c, v_in_c, v_out_c):
+    """Le survol de C est-il admissible ? Retourne (feasible, r_p)."""
+    return check_flyby()
 
 def main():
+    # Arrivée en C
     r_c, v_in_c = vehicle_state_at_c()
     v_c = velocity_of_c(r_c)
-    v_inf = v_inf_in_at_c(v_in_c, v_c)
-    v_inf_out = v_inf_out_at_c(v_inf, cp.pi / 3)
+    v_inf = v_inf_in_at_c(v_in_c, v_c)              # repère central → repère de C
 
-    speed = cp.linalg.norm(v_inf).item() # e pas oublier le .item(), car cp renvoit un tabelau CuPy à 0 dimension (cupy.ndarray, shape (), en memoire GPU). 
+    # Déviation et retour au repère central
+    v_inf_out = v_inf_out_at_c(v_inf, DEFLECTION_C)  # rotation dans le repère de C
+    v_out_c = v_out_at_c(v_c, v_inf_out)             # repère de C → repère central
 
-    print(f"r_c = {fmt(r_c.get())} km")
-    print(f"v_in,C = {v_in_c.get()} km/s")
-    print(f"v_C    = {v_c.get()} km/s")
-    print(f"v∞,C⁻  = {v_inf.get()} km/s")
-    print(f"|v∞,C⁻| = {speed:.6f} km/s")
+    # Normes: un seul passage GPU → CPU par grandeur
+    speed_in = cp.linalg.norm(v_inf).item()
+    speed_out = cp.linalg.norm(v_inf_out).item()
+    cos_angle = (cp.dot(v_inf, v_inf_out) / (speed_in * speed_out)).item()
+    angle_deg = math.degrees(math.acos(min(1.0, max(-1.0, cos_angle))))
 
+    print(f"r_c      = {fmt(r_c.get())} km")
+    print(f"v_in,C   = {fmt(v_in_c.get())} km/s")
+    print(f"v_C      = {fmt(v_c.get())} km/s")
+    print(f"v∞,C⁻    = {fmt(v_inf.get())} km/s   |v∞⁻| = {speed_in:.6f} km/s")
+    print(f"v∞,C⁺    = {fmt(v_inf_out.get())} km/s   |v∞⁺| = {speed_out:.6f} km/s")
+    print(f"v_out,C  = {fmt(v_out_c.get())} km/s")
+    print(f"déviation = {angle_deg:.6f}°")
+
+    # Contrôles arrivée
     assert r_c.shape == (3,) and v_in_c.shape == (3,)
     assert abs(r_c[2].item()) < 1e-9, "le mouvement doit rester dans le plan xy"
-    assert abs(speed - V_INF_EXPECTED) < 1e-6, speed
-    print("Contrôle OK : on retrouve le Δv d'arrivée")
+    assert abs(speed_in - V_INF_EXPECTED) < 1e-6, speed_in
+
+    # Contrôles déviation
+    assert v_inf_out.shape == (3,) and v_out_c.shape == (3,)
+    assert abs(speed_out - speed_in) < 1e-12, speed_out - speed_in
+    assert abs(angle_deg - 60.0) < 1e-9, angle_deg
+    print("Contrôles OK : norme de v∞ conservée, déviation de 60°.")
 
 
 
