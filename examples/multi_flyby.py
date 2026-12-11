@@ -15,7 +15,9 @@ from flyby_search import (
     compute_states_of_b,
     states_of_c_at,
     STATE_B_T0,
-    tile_column
+    tile_column,
+    MU_B,
+    R_MIN
 
 )
 
@@ -29,6 +31,7 @@ DEFLECTION_C = math.pi / 3  # déviation imposée au survol de C (rad), soit 60�
 
 MU_C = 90_000.0   # km³/s²
 R_MIN_C = 4000.0  # km
+FLYBY_ATOL = 1e-8   # tolérance sur |f| pour un survol balistique (km/s)
 
 # 3 regles slicing
 # 1) On separe les axes apr des virgules et attention, out[:3] veut donc dire exactement out[:3, :].
@@ -162,38 +165,74 @@ def solve_arc_grid(r_a, r_d, dates_b, dates_c, states_b, states_c):
 
     return v_depart[0], v_arrive[0]
 
-def flyby_residuals(v_dep_grid, v_arr_grid, states_b, states_c, n_b, n_c):
-    """Résidus f_B et f_C des n_b × n_c trajectoires, formes (n_b, n_c)
 
-    f = |v∞⁺| − |v∞⁻|, f = 0 signifie un survol balistique (gratuit)
+def gather_flyby_velocities(v_dep_grid, v_arr_grid, states_b, states_c):
+    """Vitesses des deux survols pour les n_b × n_c trajectoires, (3, n_b·n_c) chacune.
+
+    Retourne (v_in_b, v_out_b, v_body_b, v_in_c, v_out_c, v_body_c)
     """
-    # Numéros de dates et de colonnes, un par trajectoire (n_b × n_c,)
-    i = cp.repeat(cp.arange(n_b), n_c)      # date B : 0 0 0 0 0 1 1 ...
-    j = cp.tile(cp.arange(n_c), n_b)        # date C : 0 1 2 3 4 0 1 ...
-    idx_ab = i                              # lot AB : colonnes 0 .. n_b−1
-    idx_bc = n_b + i * n_c + j              # lot BC : après AB, paquets de n_c
-    idx_cd = n_b + n_b * n_c + j            # lot CD : après AB et BC
+    n_b, n_c = states_b.shape[1], states_c.shape[1]
+    i = cp.repeat(cp.arange(n_b), n_c)
+    j = cp.tile(cp.arange(n_c), n_b)
+    idx_ab = i
+    idx_bc = n_b + i * n_c + j
+    idx_cd = n_b + n_b * n_c + j
+    return (v_arr_grid[:, idx_ab], v_dep_grid[:, idx_bc], states_b[3:, i], v_arr_grid[:, idx_bc], v_dep_grid[:, idx_cd], states_c[3:, j])
 
-    # Vitesses du véhicule, (3, 25) chacune
-    v_in_b  = v_arr_grid[:, idx_ab]         # fin de AB    = arrivée en B
-    v_out_b = v_dep_grid[:, idx_bc]         # début de BC  = départ de B
-    v_in_c  = v_arr_grid[:, idx_bc]         # fin de BC    = arrivée en C
-    v_out_c = v_dep_grid[:, idx_cd]         # début de CD  = départ de C
 
-    # Vitesses propres des corps à la date de chaque trajectoire, (3, 25) chacune
-    v_body_b = states_b[3:, i]
-    v_body_c = states_c[3:, j]
+def flyby_residuals(v_dep_grid, v_arr_grid, states_b, states_c):
+    """Résidus f_B et f_C des n_b × n_c trajectoires, formes (n_b, n_c).
 
-    # Résidus
-    f_b = (cp.linalg.norm(v_out_b - v_body_b, axis=0) - cp.linalg.norm(v_in_b - v_body_b, axis=0))
-    f_c = (cp.linalg.norm(v_out_c - v_body_c, axis=0) - cp.linalg.norm(v_in_c - v_body_c, axis=0))
-
-    # Ligne = date B (i, lent), colonne = date C (j, rapide)
+    f = |v∞⁺| − |v∞⁻| ; f = 0 signifie un survol balistique (gratuit)
+    """
+    n_b, n_c = states_b.shape[1], states_c.shape[1]
+    v_in_b, v_out_b, v_body_b, v_in_c, v_out_c, v_body_c = gather_flyby_velocities(v_dep_grid, v_arr_grid, states_b, states_c)
+    f_b, _, _ = flyby_periapsis(v_in_b, v_out_b, v_body_b, MU_B)
+    f_c, _, _ = flyby_periapsis(v_in_c, v_out_c, v_body_c, MU_C)
     return f_b.reshape(n_b, n_c), f_c.reshape(n_b, n_c)
 
 
+def flyby_periapsis(v_in, v_out, v_body, mu):
+    """Version GPU de check_flyby pour N survols
+    v_in, v_out, v_body : (3, N). Retourne (f, r_p, delta), formes (N,)
+    f = |v∞⁺| − |v∞⁻| ; r_p = rayon de périastre nécessaire pour la déviation.
+    Cas dégénérés (vitesse nulle, déviation nulle): r_p vaut inf ou nan, filtré ensuite.
+    """
+    v_inf_in = v_in - v_body                              # (3, N) repère du corps
+    v_inf_out = v_out - v_body                            # (3, N)
+    speed_in = cp.linalg.norm(v_inf_in, axis=0)           # (N,)
+    speed_out = cp.linalg.norm(v_inf_out, axis=0)         # (N,)
+    f = speed_out - speed_in                              # (N,) résidu
 
+    # Angle de déviation, comme dans check_flyby (arctan2 : robuste près de 0° et 180°)
+    cross_norm = cp.linalg.norm(cp.cross(v_inf_in, v_inf_out, axis=0), axis=0)  # (N,)
+    dot = cp.sum(v_inf_in * v_inf_out, axis=0)            # (N,) produit scalaire colonne par colonne
+    delta = cp.arctan2(cross_norm, dot)                   # (N,) dans [0, π]
 
+    # Périastre: e = 1 / sin(δ/2), r_p = μ (e − 1) / v∞²
+    eccentricity = 1.0 / cp.sin(delta / 2.0)
+    r_p = mu * (eccentricity - 1.0) / speed_in**2
+    return f, r_p, delta
+
+def flyby_feasibility_grid(v_dep_grid, v_arr_grid, states_b, states_c):
+    """Masque (n_b, n_c) des trajectoires admissibles, et r_p,B, r_p,C (n_b, n_c).
+
+    Admissible : les deux survols sont balistiques (|f| ≤ FLYBY_ATOL), avec une
+    déviation non nulle et un périastre fini, au-dessus du minimum de chaque corps.
+    """
+    n_b, n_c = states_b.shape[1], states_c.shape[1]
+    v_in_b, v_out_b, v_body_b, v_in_c, v_out_c, v_body_c = gather_flyby_velocities(v_dep_grid, v_arr_grid, states_b, states_c)
+
+    f_b, r_p_b, delta_b = flyby_periapsis(v_in_b, v_out_b, v_body_b, MU_B)
+    f_c, r_p_c, delta_c = flyby_periapsis(v_in_c, v_out_c, v_body_c, MU_C)
+
+    feasible = (
+        (cp.abs(f_b) <= FLYBY_ATOL) & (cp.abs(f_c) <= FLYBY_ATOL)
+        & (delta_b > 0) & (delta_c > 0)
+        & cp.isfinite(r_p_b) & cp.isfinite(r_p_c)
+        & (r_p_b >= R_MIN) & (r_p_c >= R_MIN_C)
+    )
+    return (feasible.reshape(n_b, n_c), r_p_b.reshape(n_b, n_c), r_p_c.reshape(n_b, n_c))
     
 def main():
     # Arrivée en C
@@ -301,7 +340,7 @@ def main():
 
 
     # Résidus des deux survols
-    f_b, f_c = flyby_residuals(v_dep_grid, v_arr_grid, states_b, states_c, dates_b.size, dates_c.size)
+    f_b, f_c = flyby_residuals(v_dep_grid, v_arr_grid, states_b, states_c)
     assert f_b.shape == (5, 5) and f_c.shape == (5, 5)
 
     for name, f in (("f_B", f_b), ("f_C", f_c)):
@@ -313,6 +352,25 @@ def main():
     assert abs(f_b[2, 2].item()) < 1e-8, f_b[2, 2]
     assert abs(f_c[2, 2].item()) < 1e-8, f_c[2, 2]
     print("\nContrôle OK : f_B et f_C sont nuls pour la trajectoire témoin (2, 2).")
+
+    # Trajectoires admissibles
+    feasible_grid, r_p_b, r_p_c = flyby_feasibility_grid(v_dep_grid, v_arr_grid, states_b, states_c)
+    assert feasible_grid.shape == (5, 5)
+
+    print("\nAdmissibles (lignes : t_b, colonnes : t_c)")
+    print(" " * 8 + "".join(f"{tc:>7.0f}" for tc in dates_c.get()))
+    for tb, row in zip(dates_b.get(), feasible_grid.get()):
+        print(f"{tb:8.0f}" + "".join(f"{'oui' if ok else '·':>7}" for ok in row))
+
+    n_feasible = int(feasible_grid.sum().item())
+    print(f"\n{n_feasible} trajectoire(s) admissible(s) sur {feasible_grid.size}")
+    print(f"Témoin (2, 2) : r_p,B = {r_p_b[2, 2].item():.2f} km, r_p,C = {r_p_c[2, 2].item():.2f} km")
+
+    assert feasible_grid[2, 2].item()
+    assert abs(r_p_b[2, 2].item() - 4142.14) < 0.01, r_p_b[2, 2]
+    assert abs(r_p_c[2, 2].item() - 9669.62) < 0.01, r_p_c[2, 2]
+    print("Contrôle OK : la version GPU retrouve les périastres de check_flyby.")
+
 
 
 
