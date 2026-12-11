@@ -12,6 +12,10 @@ from flyby_search import (
     V_BEFORE_FLYBY, 
     MU_CENTRAL, 
     compute_points_a_and_c,
+    compute_states_of_b,
+    states_of_c_at,
+    STATE_B_T0
+
 )
 
 T_A = -1000.0   # départ (s)
@@ -109,7 +113,16 @@ def solve_three_arcs(r_a, r_b, r_c, r_d):
 
     return v_depart[0], v_arrive[0] # branche 0 → (3, 3) chacun
 
+def ephemeris_b(dates_b):
+    """État de B (6, n) aux dates dates_b. Référence : STATE_B_T0 à t = 0."""
+    return compute_states_of_b(dates_b)
 
+def ephemeris_c(dates_c, r_c, v_c):
+    """État de C (6, n) aux dates dates_c. Référence : (r_c, v_c) à T_C."""
+    states_c_reference = cp.concatenate((r_c, v_c))  #( 6,)
+    return states_of_c_at(dates_c, states_c_reference) #(6, n)
+
+    
 def main():
     # Arrivée en C
     r_c, v_in_c = vehicle_state_at_c()
@@ -186,6 +199,22 @@ def main():
         print(f"{name:13s} : {fmt(lambert.get())} km/s   écart = {error:.2e}")
         cp.testing.assert_allclose(lambert, reference, atol=1e-8, rtol=0)
     print("Contrôle OK : Lambert retrouve les 5 vitesses de la trajectoire.")
+
+    dates_b = cp.array([-100, -50, 0, 50, 100], dtype=cp.float64)
+    dates_c = cp.array([900, 950, 1000, 1050, 1100], dtype=cp.float64)
+    states_b = ephemeris_b(dates_b)              # (6, 5)
+    states_c = ephemeris_c(dates_c, r_c, v_c)    # (6, 5)
+
+    print(f"\n{'t_b (s)':>8} | {'r_B (km)':^31} || {'t_c (s)':>8} | {'r_C (km)':^31}")
+    for tb, rb, tc, rc in zip(dates_b.get(), states_b[:3].T.get(), dates_c.get(), states_c[:3].T.get()):
+        print(f"{tb:8.0f} | {fmt(rb)} || {tc:8.0f} | {fmt(rc)}")
+
+    # Formes
+    assert states_b.shape == (6, 5) and states_c.shape == (6, 5)
+    
+    # Colonne centrale = état de référence au bit près (durée nulle)
+    cp.testing.assert_array_equal(states_b[:, 2], cp.asarray(STATE_B_T0, dtype=cp.float64))
+    cp.testing.assert_array_equal(states_c[:, 2], cp.concatenate((r_c, v_c)))
 
 if __name__ == "__main__":
     main()
