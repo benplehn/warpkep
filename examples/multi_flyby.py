@@ -14,7 +14,8 @@ from flyby_search import (
     compute_points_a_and_c,
     compute_states_of_b,
     states_of_c_at,
-    STATE_B_T0
+    STATE_B_T0,
+    tile_column
 
 )
 
@@ -122,6 +123,48 @@ def ephemeris_c(dates_c, r_c, v_c):
     states_c_reference = cp.concatenate((r_c, v_c))  #( 6,)
     return states_of_c_at(dates_c, states_c_reference) #(6, n)
 
+
+def solve_arc_grid(r_a, r_d, dates_b, dates_c, states_b, states_c):
+    """35 arcs Lambert en un appel. Retourne (v_depart, v_arrive), formes (3, 35)."""
+
+    n_b, n_c = dates_b.size, dates_c.size
+    pos_b = states_b[:3] # (3, 5) positions de B
+    pos_c = states_c[:3]  # (3, 5) positions de C
+
+    # Lot AB : départ A (répété), arrivée en B, durée t_b − T_A
+    dep_ab = tile_column(r_a, n_b) # (3, 5)
+    arr_ab = pos_b
+    tof_ab = dates_b - T_A
+
+    # Lot BC : chaque B face à chaque C
+    dep_bc = cp.repeat(pos_b, n_c, axis=1) # (3, 25)
+    arr_bc = cp.tile(pos_c, (1, n_b)) # (3, 5) → (3, 25)
+    tof_bc = cp.tile(dates_c, n_b) - cp.repeat(dates_b, n_c) # (25,)
+
+    # Lot CD : départ C, arrivée D (répété), durée T_D − t_c
+    dep_cd = pos_c  # (3, 5)
+    arr_cd = tile_column(r_d, n_c)  # (3, 5)
+    tof_cd = T_D - dates_c
+
+    # Concaténation
+    departures = cp.ascontiguousarray(cp.concatenate((dep_ab, dep_bc, dep_cd), axis=1)) # (3, 35)
+    arrivals = cp.ascontiguousarray(cp.concatenate((arr_ab, arr_bc, arr_cd), axis=1))  # (3, 35)
+    durations = cp.concatenate((tof_ab, tof_bc, tof_cd))
+
+    # Appel au solveur
+    v_depart, v_arrive, _, branch_statuses, _, statuses, _, solution_count, complete = warpkep.solve_lambert(departures, arrivals, durations, mu=MU_CENTRAL, revolutions=0, long_arc=False)
+
+    # Mêmes vérifications que solve_both_arcs dans flyby_search
+    assert cp.all(statuses == 0).item(), statuses
+    assert cp.all(solution_count == 1).item(), solution_count
+    assert cp.all(complete == 1).item(), complete
+    assert cp.all(branch_statuses[0] == 0).item(), branch_statuses[0]
+
+    return v_depart[0], v_arrive[0]
+
+
+
+
     
 def main():
     # Arrivée en C
@@ -215,6 +258,20 @@ def main():
     # Colonne centrale = état de référence au bit près (durée nulle)
     cp.testing.assert_array_equal(states_b[:, 2], cp.asarray(STATE_B_T0, dtype=cp.float64))
     cp.testing.assert_array_equal(states_c[:, 2], cp.concatenate((r_c, v_c)))
+
+    # 35 arcs Lambert en un appel
+    r_d_ref = r_d   # D est fixe
+    v_dep_grid, v_arr_grid = solve_arc_grid(r_a, r_d_ref, dates_b, dates_c, states_b, states_c)
+    assert v_dep_grid.shape == (3, 35) and v_arr_grid.shape == (3, 35)
+
+    # Colonnes 2, 17, 32 de la grille ↔ arcs 0, 1, 2 de la trajectoire témoin
+    for grid_col, ref_col in ((2, 0), (17, 1), (32, 2)):
+        cp.testing.assert_allclose(v_dep_grid[:, grid_col], v_depart[:, ref_col], atol=1e-10, rtol=0)
+        cp.testing.assert_allclose(v_arr_grid[:, grid_col], v_arrive[:, ref_col], atol=1e-10, rtol=0)
+    print("Contrôle OK : les arcs 2, 17 et 32 de la grille retrouvent la trajectoire témoin.")
+
+
+
 
 if __name__ == "__main__":
     main()

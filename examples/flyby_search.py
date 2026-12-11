@@ -383,8 +383,7 @@ def beam_search(k):
     # Étape 2 : raccord en B pour les arcs conservés seulement
     best = None
     for arc in beam:
-        feasible, r_p = check_flyby(v_b, arc["v_in"], v_out,
-                                    mu_b=MU_B, r_min=R_MIN, speed_atol=1e-8)
+        feasible, r_p = check_flyby(v_b, arc["v_in"], v_out, mu_b=MU_B, r_min=R_MIN, speed_atol=1e-8)
         print(f"  {arc['name']} : {'accepté' if feasible else 'rejeté'}, r_p = {r_p}")
         if not feasible:
             continue
