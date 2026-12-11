@@ -162,6 +162,35 @@ def solve_arc_grid(r_a, r_d, dates_b, dates_c, states_b, states_c):
 
     return v_depart[0], v_arrive[0]
 
+def flyby_residuals(v_dep_grid, v_arr_grid, states_b, states_c, n_b, n_c):
+    """Résidus f_B et f_C des n_b × n_c trajectoires, formes (n_b, n_c)
+
+    f = |v∞⁺| − |v∞⁻|, f = 0 signifie un survol balistique (gratuit)
+    """
+    # Numéros de dates et de colonnes, un par trajectoire (n_b × n_c,)
+    i = cp.repeat(cp.arange(n_b), n_c)      # date B : 0 0 0 0 0 1 1 ...
+    j = cp.tile(cp.arange(n_c), n_b)        # date C : 0 1 2 3 4 0 1 ...
+    idx_ab = i                              # lot AB : colonnes 0 .. n_b−1
+    idx_bc = n_b + i * n_c + j              # lot BC : après AB, paquets de n_c
+    idx_cd = n_b + n_b * n_c + j            # lot CD : après AB et BC
+
+    # Vitesses du véhicule, (3, 25) chacune
+    v_in_b  = v_arr_grid[:, idx_ab]         # fin de AB    = arrivée en B
+    v_out_b = v_dep_grid[:, idx_bc]         # début de BC  = départ de B
+    v_in_c  = v_arr_grid[:, idx_bc]         # fin de BC    = arrivée en C
+    v_out_c = v_dep_grid[:, idx_cd]         # début de CD  = départ de C
+
+    # Vitesses propres des corps à la date de chaque trajectoire, (3, 25) chacune
+    v_body_b = states_b[3:, i]
+    v_body_c = states_c[3:, j]
+
+    # Résidus
+    f_b = (cp.linalg.norm(v_out_b - v_body_b, axis=0) - cp.linalg.norm(v_in_b - v_body_b, axis=0))
+    f_c = (cp.linalg.norm(v_out_c - v_body_c, axis=0) - cp.linalg.norm(v_in_c - v_body_c, axis=0))
+
+    # Ligne = date B (i, lent), colonne = date C (j, rapide)
+    return f_b.reshape(n_b, n_c), f_c.reshape(n_b, n_c)
+
 
 
 
@@ -270,6 +299,20 @@ def main():
         cp.testing.assert_allclose(v_arr_grid[:, grid_col], v_arrive[:, ref_col], atol=1e-10, rtol=0)
     print("Contrôle OK : les arcs 2, 17 et 32 de la grille retrouvent la trajectoire témoin.")
 
+
+    # Résidus des deux survols
+    f_b, f_c = flyby_residuals(v_dep_grid, v_arr_grid, states_b, states_c, dates_b.size, dates_c.size)
+    assert f_b.shape == (5, 5) and f_c.shape == (5, 5)
+
+    for name, f in (("f_B", f_b), ("f_C", f_c)):
+        print(f"\n{name} (km/s) — lignes : t_b, colonnes : t_c")
+        print(" " * 8 + "".join(f"{tc:>12.0f}" for tc in dates_c.get()))
+        for tb, row in zip(dates_b.get(), f.get()):
+            print(f"{tb:8.0f}" + "".join(f"{x:+12.4e}" for x in row))
+
+    assert abs(f_b[2, 2].item()) < 1e-8, f_b[2, 2]
+    assert abs(f_c[2, 2].item()) < 1e-8, f_c[2, 2]
+    print("\nContrôle OK : f_B et f_C sont nuls pour la trajectoire témoin (2, 2).")
 
 
 
